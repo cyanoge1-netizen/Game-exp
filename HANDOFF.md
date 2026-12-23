@@ -15,4 +15,3 @@ All core simulation modules, procedural textures, GLSL ES 3.0 shaders, multi-par
 1. **Live `.ogg` playback backend**: wire `cpal` + `lewton` (or `kira`/`rodio`) behind `crates/app/src/audio.rs::AudioEngine` to decode and play the 185 bundled `.ogg` clips in `assets/sfx/` and `assets/audio/`.
 2. **Pre-sortie UI screens**: map selector (all 6 maps), airframe selector (AC-130U/J, AH-64E, MQ-9), difficulty, Custom Armory yield sliders, crate-opening screen, and leaderboard view rendered in `crates/app/src/hud.rs`.
 3. **Gameplay depth polish**: wire `special_weapons.rs` (Zeus beam, railgun, arc chain, singularity, cryo, EMP, swarm, inverter) and `weapons.rs` (Custom Armory) directly into `SimWorld::try_fire` weapon rack slots, plus flare countermeasures and building rubble skirts.
-4. **Full WebView fallback**: `.github/workflows/build-apk.yml` remains intact so the original optimized WebView game is also always buildable.

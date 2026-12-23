@@ -1,15 +1,17 @@
-# Spectre Overwatch APK
+# Spectre Overwatch — Native Rust Android APK
 
-This repository includes two Android build options on GitHub Actions:
+This repository builds **Spectre Overwatch** as a **100% native Rust + OpenGL ES 3.0 Android app** (`NativeActivity` via `cargo-ndk`) with **no WebView**.
 
-1. **Full Playable Game (Optimized WebView APK)** — Workflow: **Build APK**
-   - Contains the complete game, 185 `.ogg` audio clips, global leaderboard, and built-in mobile thermal/FPS optimizations (30 / 60 / Unlimited FPS cap, pause render skip, 15 FPS menu demos, configurable 512/1024/2048/Off shadows, Off/Half/Full bloom, MSAA off on touch, 1× HUD scale on touch, and background timer pause).
-2. **Native Rust + Android Starter Port (`cargo-ndk`)** — Workflow: **Build Rust ARM64 APK (cargo-ndk)**
-   - Contains the Rust workspace (`Cargo.toml`, `crates/sim`, `crates/app`), ported terrain/armory/leaderboard/camera/frame-pacer core, GLSL ES 3.0 shaders, and Android `NativeActivity` packaging.
-   - Note: This is a vertical-slice foundation (not yet all 27k lines of gameplay). See `SPEC.md` and `HANDOFF.md` for the remaining port checklist.
+## Architecture
+- `crates/sim` — Pure Rust game simulation (all 6 maps, destructible buildings, enemies & vehicles, Siege & endless Zombie waves, combat/explosions/SAMs, FX, mission director, ranks/crates/scrap crafting, leaderboard, and Wild/Zombie weapon definitions).
+- `crates/app` — Native Android entry point (`android-activity`), OpenGL ES 3.0 renderer (`glow`), procedural textures, GLSL ES 3.0 shaders, multi-part 3D meshes, interactive phosphor-mono 2D touch HUD, pause FPS/shadow/bloom controls, local saves, and `.ogg` SFX manifest.
+- `rust-android/AndroidManifest.xml` — NativeActivity manifest (`android:hasCode="false"`, GLES 3.0, zero WebView).
 
-## How to Get the APK on GitHub
+## How to Build the APK on GitHub
 1. Push/sync this project to the `main` branch on GitHub.
 2. Open the **Actions** tab on GitHub.
-3. Click **Build Rust ARM64 APK (cargo-ndk)** (to compile the native Rust starter APK) or **Build APK** (to download the full playable game APK).
-4. Download the APK from the **Artifacts** section and install it on your Android device.
+3. Wait for (or manually run) **Build Rust ARM64 APK (cargo-ndk)**.
+4. Download `SpectreOverwatch-rust-arm64-debug` from **Artifacts** and install the APK on your ARM64 Android device.
+
+## Remaining Optional Enhancements
+See `HANDOFF.md` for the checklist (live `.ogg` audio decoder backend, pre-sortie menus, special weapon firing effects, and optional remote leaderboard configuration).
