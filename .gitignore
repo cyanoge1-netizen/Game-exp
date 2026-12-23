@@ -2,3 +2,5 @@ build/
 sdk/
 debug.keystore
 *.apk
+
+target/

@@ -1,10 +1,8 @@
 //! Verbatim map layouts and color palettes ported from `assets/index.html:4846-5151`.
 
-use serde::{Deserialize, Serialize};
-
 pub const WIND: [f32; 2] = [0.75, 0.3];
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy)]
 pub struct MapLayout {
     pub lx: &'static [f32],
     pub lz: &'static [f32],

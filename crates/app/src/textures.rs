@@ -13,10 +13,10 @@ pub fn build_detail_rgba() -> Vec<u8> {
             let i = (y * n + x) * 4;
             let xf = x as f32;
             let yf = y as f32;
-            let fine = fbm(xf / 16.0, yf / 16.0, 4, 16.0) * 0.7 + hash2(xf, yf) * 0.3;
-            let med = fbm(xf / 64.0 + 3.1, yf / 64.0 + 7.7, 5, 4.0);
-            let st = fbm(xf / 6.0 + 11.0, yf / 128.0, 3, 42.6667) * 0.6
-                + fbm(xf / 32.0, yf / 32.0 + 5.0, 3, 8.0) * 0.4;
+            let fine = fbm(xf / 16.0, yf / 16.0, 4, 16) * 0.7 + hash2(x as i32, y as i32) * 0.3;
+            let med = fbm(xf / 64.0 + 3.1, yf / 64.0 + 7.7, 5, 4);
+            let st = fbm(xf / 6.0 + 11.0, yf / 128.0, 3, 42) * 0.6
+                + fbm(xf / 32.0, yf / 32.0 + 5.0, 3, 8) * 0.4;
             data[i] = (fine * 255.0).clamp(0.0, 255.0) as u8;
             data[i + 1] = ((med - 0.5) * 1.6 * 255.0 + 128.0).clamp(0.0, 255.0) as u8;
             data[i + 2] = (st * 255.0).clamp(0.0, 255.0) as u8;
@@ -34,7 +34,7 @@ pub fn build_grain_rgba(seed: u32) -> Vec<u8> {
     for i in 0..(n * n) {
         data[i * 4] = (rng.next_f32() * 255.0) as u8;
         data[i * 4 + 1] = (rng.next_f32() * 255.0) as u8;
-        data[i * 4 + 2] = (hash2(0.0, (i / n) as f32) * 255.0) as u8;
+        data[i * 4 + 2] = (hash2(0, (i / n) as i32) * 255.0) as u8;
         data[i * 4 + 3] = 255;
     }
     data

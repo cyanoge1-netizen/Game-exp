@@ -290,7 +290,7 @@ impl Renderer {
                 BSTATE_DIM as i32,
                 glow::RGBA,
                 glow::UNSIGNED_BYTE,
-                PixelUnpackData::Slice(Some(&sim.structures.bstate_rgba)),
+                PixelUnpackData::Slice(&sim.structures.bstate_rgba),
             );
             sim.structures.bstate_dirty = false;
         }
@@ -519,7 +519,7 @@ unsafe fn make_rgba8_tex(gl: &Context, w: i32, h: i32, pixels: &[u8], filter: u3
         0,
         glow::RGBA,
         glow::UNSIGNED_BYTE,
-        PixelUnpackData::Slice(Some(pixels)),
+        Some(pixels),
     );
     gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, filter as i32);
     gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, filter as i32);
@@ -540,7 +540,7 @@ unsafe fn make_color_target(gl: &Context, w: i32, h: i32, with_depth: bool) -> R
         0,
         glow::RGBA,
         glow::UNSIGNED_BYTE,
-        PixelUnpackData::Slice(None),
+        None,
     );
     gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
     gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);

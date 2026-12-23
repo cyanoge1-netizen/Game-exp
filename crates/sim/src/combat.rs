@@ -130,7 +130,9 @@ pub fn apply_detonation(
     let mut score_gain = 0u32;
 
     if blast_r >= 8.0 {
-        terrain.add_crater(x, z, blast_r * 0.35, (blast_r * 0.08).clamp(0.4, 3.2));
+        let crater_depth = (blast_r * 0.08).clamp(0.4, 3.2);
+        let crater_seed = (x * 0.37 + z * 0.61).abs().fract();
+        terrain.add_crater(x, z, blast_r * 0.35, Some(crater_depth), 0.0, crater_seed);
     }
 
     for h in humans.iter_mut() {
