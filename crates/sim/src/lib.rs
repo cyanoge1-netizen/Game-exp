@@ -4,10 +4,12 @@
 pub mod combat;
 pub mod constants;
 pub mod director;
+pub mod enemy_weapons;
 pub mod entities;
 pub mod fx;
 pub mod leaderboard;
 pub mod maps;
+pub mod ordnance;
 pub mod progression;
 pub mod special_weapons;
 pub mod structures;
@@ -17,17 +19,20 @@ pub mod weapons;
 
 use std::time::Duration;
 
-use combat::{apply_detonation, step_guided, step_sams, EnemySam, GuidedRound};
+use combat::{apply_detonation, step_arcs, step_guided, step_sams, ArcRound, EnemySam, GuidedRound};
 use constants::{
     zoom_fov_deg, AIRCRAFT, AIM_MAX_RADIUS, DEMO_FPS_CAP, FIXED_DT_CAP_SECS, MAPS,
     ORBIT_R_MAX_MULT, ORBIT_R_MIN_MULT, ORBIT_SLEW_SPEED, SIM_FIXED_DT_SECS, WeaponKind,
-    WEAPONS_CORE,
+    WeaponSpec,
 };
 use director::Director;
-use entities::{step_humans, step_vehicles, EnemyHelo, Human, HumanRole, Team, Vehicle};
+use entities::{
+    step_humans, step_vehicles, EnemyHelo, Human, HumanRole, InfantryEvent, Team, Vehicle, SQUAD_N,
+};
 use fx::FxWorld;
 use glam::{Mat4, Vec3};
 use maps::{generate_lots, MAPS_FULL};
+use ordnance::{loadout_for, loadout_weapon};
 use progression::LockerSave;
 use serde::{Deserialize, Serialize};
 use structures::{CollapseEvent, StructureWorld};
@@ -242,6 +247,7 @@ pub struct SimWorld {
     pub vehicles: Vec<Vehicle>,
     pub helos: Vec<EnemyHelo>,
     pub guided: Vec<GuidedRound>,
+    pub arcs: Vec<ArcRound>,
     pub sams: Vec<EnemySam>,
     pub weapon_states: Vec<WeaponState>,
     pub waves: WaveDirector,
@@ -254,55 +260,96 @@ pub struct SimWorld {
     pub static_fx: f32,
     pub score: u32,
     pub kills: u32,
+    pub enemy_kia: u32,
+    pub friendly_kia: u32,
     pub integrity: f32,
     pub flares: u16,
     pub last_banner: Option<String>,
+    pub end_reason: Option<String>,
     pub world_dirty: bool,
     pub pacer: FramePacer,
 }
 
 impl SimWorld {
     pub fn new(fps_cap: FpsCap) -> Self {
-        let ac = &AIRCRAFT[0];
-        let map_meta = MAPS[0];
-        let map_full = &MAPS_FULL[0];
+        Self::create(0, 0, 1, GameModeKind::Siege, GameState::Brief, fps_cap)
+    }
+
+    /// Rebuild the full mission state for a chosen mode/map/airframe/difficulty.
+    /// Mirrors the reset portion of `initGame` (`assets/index.html:16830-16980`)
+    /// plus `setupSiege`.
+    pub fn start_mission(
+        &mut self,
+        mode: GameModeKind,
+        map_idx: usize,
+        ac_idx: usize,
+        diff_idx: usize,
+    ) {
+        let map_idx = map_idx.min(MAPS.len() - 1);
+        let ac_idx = ac_idx.min(AIRCRAFT.len() - 1);
+        let diff_idx = diff_idx.min(constants::DIFFS.len() - 1);
+        let cap = self.pacer.cap;
+        let locker = self.locker.clone();
+        *self = Self::create(map_idx, ac_idx, diff_idx, mode, GameState::Play, cap);
+        self.locker = locker;
+        self.pacer.on_state_change(GameState::Play);
+    }
+
+    fn create(
+        map_idx: usize,
+        ac_idx: usize,
+        diff_idx: usize,
+        mode: GameModeKind,
+        state: GameState,
+        fps_cap: FpsCap,
+    ) -> Self {
+        let ac = &AIRCRAFT[ac_idx];
+        let map_meta = MAPS[map_idx];
+        let map_full = &MAPS_FULL[map_idx];
         let terrain = Terrain::new(map_meta);
         let lots = generate_lots(map_full);
         let mut structures = StructureWorld::new();
         structures.load_lots(map_full, &lots, &terrain);
-        let mut rng = SeedRng::new(map_meta.seed);
+        let rng = SeedRng::new(map_meta.seed);
         let mut humans = Vec::new();
-        // Spawn JACKAL friendly squad inside the compound yard.
         let [cx, cz] = map_full.layout.compound;
-        for i in 0..4u32 {
-            let off_x = (i as f32 - 1.5) * 3.0;
-            humans.push(Human::spawn_soldier(i + 1, Team::Friendly, HumanRole::Rifle, cx + off_x, cz, &terrain, 1, 0));
+        // JACKAL: 12 pax (`SQUAD_N`). Siege/zombie dig in with 1.3x HP; story uses base HP.
+        let hp_mult = if mode == GameModeKind::Story { 1.0 } else { 1.3 };
+        for i in 0..SQUAD_N {
+            let ox = ((i % 4) as f32 - 1.5) * 5.0 + ((i / 4) as f32 - 1.0) * 1.5;
+            let oz = ((i / 4) as f32 - 1.0) * 4.0;
+            let h = Human::spawn_soldier(
+                i as u32 + 1, Team::Friendly, HumanRole::Rifle, "rifle",
+                cx + ox, cz + 4.0 + oz, &terrain, diff_idx, 0,
+            )
+            .with_hp_mult(hp_mult);
+            humans.push(h);
         }
-        // Populate initial hostile contacts so the scene is alive immediately.
-        let mut waves = WaveDirector::new(GameModeKind::Siege);
-        waves.next_id = 100;
-        let _ = rng.next_f32();
-        let weapon_states = WEAPONS_CORE.iter().map(|w| WeaponState { cool: 0.0, ammo: w.mag, reload: 0.0, heat: 0.0, overheat: 0.0 }).collect();
-
+        let weapons = loadout_for(ac);
+        let weapon_states = weapons.iter().map(|w| WeaponState::new(w.mag)).collect();
+        let mut waves = WaveDirector::new(mode);
+        // Keep wave-spawned IDs clear of the friendly squad IDs.
+        waves.next_id = 1000;
         Self {
-            state: GameState::Brief,
+            state,
             time: 0.0,
             time_scale: 1.0,
-            map_idx: 0,
-            diff_idx: 1,
-            ac_idx: 0,
-            weapon_idx: 1,
-            zoom_idx: 0,
+            map_idx,
+            diff_idx,
+            ac_idx,
+            weapon_idx: 1.min(weapons.len() - 1),
+            zoom_idx: 1,
             mode: SensorMode::WhiteHot,
             pal_id: 0,
             foe_tint: [0.0; 4],
-            orbit: OrbitState::for_airframe(0),
+            orbit: OrbitState::for_airframe(ac_idx),
             terrain,
             structures,
             humans,
             vehicles: Vec::new(),
             helos: Vec::new(),
             guided: Vec::new(),
+            arcs: Vec::new(),
             sams: Vec::new(),
             weapon_states,
             waves,
@@ -315,12 +362,21 @@ impl SimWorld {
             static_fx: 0.0,
             score: 0,
             kills: 0,
+            enemy_kia: 0,
+            friendly_kia: 0,
             integrity: 100.0,
             flares: ac.flares,
             last_banner: None,
+            end_reason: None,
             world_dirty: true,
             pacer: FramePacer::new(fps_cap),
         }
+    }
+
+    /// Active player weapon through the selected airframe's 5-slot loadout.
+    pub fn active_weapon(&self) -> &'static WeaponSpec {
+        let ac = &AIRCRAFT[self.ac_idx.min(AIRCRAFT.len() - 1)];
+        loadout_weapon(ac, self.weapon_idx)
     }
 
     pub fn transition(&mut self, next: GameState) {
@@ -351,56 +407,215 @@ impl SimWorld {
         }
     }
 
+    /// Port of `tryFire` (`assets/index.html:19229-19357`) for the player gunship.
+    /// Uses the airframe's 5-slot loadout rather than indexing `WEAPONS_CORE`; handles
+    /// ammo/reload/heat/overheat, AA-seeker gating, spread, airburst, shell/rocket
+    /// ballistic rounds, and missile/bomb guided rounds.
     pub fn try_fire(&mut self, cam: &CameraFrame) -> bool {
-        let wi = self.weapon_idx.min(WEAPONS_CORE.len() - 1);
-        let w = &WEAPONS_CORE[wi];
-        let ws = &mut self.weapon_states[wi];
-        if ws.cool > 0.0 || ws.reload > 0.0 || ws.overheat > 0.0 {
+        let w = self.active_weapon();
+        let slot = self.weapon_idx.min(self.weapon_states.len().saturating_sub(1));
+        if slot >= self.weapon_states.len() {
             return false;
         }
-        if w.mag > 0 && ws.ammo == 0 {
-            return false;
-        }
-        ws.cool = 1.0 / w.rate.max(0.1);
-        if w.mag > 0 {
-            ws.ammo -= 1;
-            if ws.ammo == 0 {
-                ws.reload = w.reload;
+        {
+            let ws = &self.weapon_states[slot];
+            if ws.cool > 0.0 || ws.reload > 0.0 || ws.overheat > 0.0 {
+                return false;
             }
+            if w.mag > 0 && ws.ammo == 0 {
+                return false;
+            }
+        }
+
+        let mut target = [
+            self.orbit.aim_x,
+            self.terrain.surf_h(self.orbit.aim_x, self.orbit.aim_z),
+            self.orbit.aim_z,
+        ];
+        let mut aa_helo_id: Option<u32> = None;
+        if w.aa_only {
+            // `aaTarget()`: the seeker only accepts an enemy helo near the reticle.
+            // (Raycast projection lands with the camera parity pass; this is the same
+            // reticle-distance gate expressed in world metres at the aim point.)
+            let mut best: Option<(u32, f32, f32, f32, f32, f32)> = None;
+            let mut bd = 80.0_f32 * 80.0;
+            for h in &self.helos {
+                if !h.alive {
+                    continue;
+                }
+                let d2 = (h.x - target[0]).powi(2) + (h.z - target[2]).powi(2);
+                if d2 < bd {
+                    bd = d2;
+                    best = Some((h.id, h.x, h.y, h.z, h.vx, h.vz));
+                }
+            }
+            let Some((id, hx, hy, hz, hvx, hvz)) = best else {
+                return false;
+            };
+            aa_helo_id = Some(id);
+            target = [hx + hvx * 0.25, hy + 2.0, hz + hvz * 0.25];
+        }
+
+        let cam_pos = [cam.pos.x, cam.pos.y, cam.pos.z];
+        let dist = ((target[0] - cam_pos[0]).powi(2)
+            + (target[1] - cam_pos[1]).powi(2)
+            + (target[2] - cam_pos[2]).powi(2))
+        .sqrt()
+        .max(1.0);
+        let heat_mul = if w.mag == 0 {
+            1.0 + self.weapon_states[slot].heat * 1.5
         } else {
-            ws.heat = (ws.heat + w.heat_per).min(1.0);
-            if ws.heat >= 1.0 {
-                ws.overheat = 2.6;
+            1.0
+        };
+        let sp = w.spread * heat_mul;
+        if sp > 0.0 {
+            for c in &mut target {
+                *c += self.rng.range(-sp, sp) * dist;
             }
         }
-        let target = [self.orbit.aim_x, self.terrain.surf_h(self.orbit.aim_x, self.orbit.aim_z), self.orbit.aim_z];
-        let mut collapses = Vec::new();
+        if w.airburst > 0.0 && w.kind == WeaponKind::Shell {
+            target[1] += w.airburst;
+        }
+
+        {
+            let ws = &mut self.weapon_states[slot];
+            ws.cool = 1.0 / w.rate.max(0.1);
+            if w.mag > 0 {
+                ws.ammo = ws.ammo.saturating_sub(1);
+                if ws.ammo == 0 {
+                    ws.reload = w.reload;
+                }
+            } else {
+                ws.heat = (ws.heat + w.heat_per).min(1.0);
+                if ws.heat >= 1.0 {
+                    ws.overheat = 2.6;
+                }
+            }
+        }
+
+        let side = if AIRCRAFT[self.ac_idx.min(AIRCRAFT.len() - 1)].key == "ah64" { 0.0 } else { 4.0 };
+        let muzzle = [cam_pos[0], cam_pos[1] - side, cam_pos[2]];
+        let mut collapses: Vec<CollapseEvent> = Vec::new();
         match w.kind {
             WeaponKind::Missile | WeaponKind::Bomb => {
-                self.guided.push(GuidedRound::from_spec(w, [cam.pos.x, cam.pos.y, cam.pos.z], target, None));
+                self.guided.push(GuidedRound::from_spec(
+                    w,
+                    [muzzle[0], muzzle[1] - 3.0, muzzle[2]],
+                    target,
+                    aa_helo_id,
+                ));
                 self.director.say("FCO", "Weapon released. Lasing target.", 2.5);
             }
+            WeaponKind::Shell | WeaponKind::Rocket => {
+                // Ballistic `G.shells` round: tracer now, detonation on arrival.
+                let tracer_col = if w.kind == WeaponKind::Rocket {
+                    [1.0, 0.65, 0.32]
+                } else {
+                    [1.0, 0.85, 0.55]
+                };
+                self.fx.spawn_tracer(muzzle, target, w.speed, tracer_col);
+                self.arcs.push(ArcRound::from_weapon(w, muzzle, target, 0.0));
+            }
             _ => {
-                self.fx.spawn_tracer([cam.pos.x, cam.pos.y - 6.0, cam.pos.z], target, w.speed, [1.0, 0.85, 0.55]);
+                // Beam/arc/strike special weapons are wired through their own
+                // processors in Phase 1D; keep a working detonation until then.
+                self.fx.spawn_tracer(muzzle, target, w.speed, [0.7, 0.85, 1.0]);
                 let det = apply_detonation(
                     target[0], target[1], target[2],
                     w.blast_r, w.dmg, w.vdmg, w.bdmg, w.shake, w.flash,
                     &mut self.terrain, &mut self.structures, &mut self.humans,
                     &mut self.vehicles, &mut self.helos, &mut collapses,
                 );
-                self.fx.spawn_explosion(det.x, det.y, det.z, det.radius, &mut self.rng);
-                self.score += det.score_gain;
-                self.kills += det.kills;
-                self.director.register_kill(det.kills + det.v_kills, det.score_gain);
-                self.orbit.shake = (self.orbit.shake + det.shake).min(14.0);
-                self.orbit.recoil = (self.orbit.recoil + det.shake * 0.5).min(4.0);
-                self.flash = self.flash.max(det.flash);
-                if det.kills > 0 || det.v_kills > 0 {
-                    self.hit_fx = 1.0;
-                }
+                self.on_detonation(det);
             }
         }
+
+        // Recoil/kick from `tryFire` (`W.r > 15 ? 1.1 : W.r > 7 ? .35 : .08`).
+        let kick = match w.kind {
+            WeaponKind::Bomb => 0.2,
+            WeaponKind::Missile => 0.4,
+            _ => {
+                if w.blast_r > 15.0 {
+                    1.1
+                } else if w.blast_r > 7.0 {
+                    0.35
+                } else {
+                    0.08
+                }
+            }
+        };
+        self.orbit.shake = (self.orbit.shake + kick).min(14.0);
+        self.orbit.recoil = (self.orbit.recoil + kick * 0.8).min(4.0);
         true
+    }
+
+    fn on_detonation(&mut self, det: combat::DetonationEvent) {
+        self.fx.spawn_explosion(det.x, det.y, det.z, det.radius, &mut self.rng);
+        self.score += det.score_gain;
+        self.kills += det.kills;
+        self.enemy_kia += det.kills;
+        self.director.register_kill(det.kills + det.v_kills, det.score_gain);
+        self.orbit.shake = (self.orbit.shake + det.shake).min(14.0);
+        self.orbit.recoil = (self.orbit.recoil + det.shake * 0.5).min(4.0);
+        self.flash = self.flash.max(det.flash);
+        if det.kills > 0 || det.v_kills > 0 {
+            self.hit_fx = 1.0;
+        }
+    }
+
+    /// `updateWaves` clear block (index.html:17403-17420): full rack rearm, flares
+    /// refilled, integrity +10 capped at 100.
+    fn rearm_after_wave(&mut self) {
+        let ac = &AIRCRAFT[self.ac_idx.min(AIRCRAFT.len() - 1)];
+        let load = loadout_for(ac);
+        for (ws, w) in self.weapon_states.iter_mut().zip(load.iter()) {
+            ws.reload = 0.0;
+            ws.ammo = w.mag;
+            ws.heat = 0.0;
+            ws.overheat = 0.0;
+        }
+        self.flares = ac.flares;
+        self.integrity = (self.integrity + 10.0).min(100.0);
+    }
+
+    /// `checkLoss` (`assets/index.html:18390-18408`): compound lost at 10 friendly
+    /// KIA in siege/zombie (8 in story), or all hands down; also aircraft shoot-down.
+    fn check_loss(&mut self) {
+        if self.state != GameState::Play {
+            return;
+        }
+        let standing = self.humans.iter().filter(|h| h.team == Team::Friendly && h.alive).count();
+        let bodies = self.humans.iter().filter(|h| h.team == Team::Friendly && !h.alive).count() as u32;
+        let lost = self.friendly_kia.max(bodies);
+        let siege = matches!(self.waves.mode, GameModeKind::Siege | GameModeKind::Zombie);
+        let zombie = self.waves.mode == GameModeKind::Zombie;
+        let wv = self.waves.wave_n.max(1);
+        let ac = &AIRCRAFT[self.ac_idx.min(AIRCRAFT.len() - 1)];
+        let reason = if self.integrity <= 0.0 {
+            Some(format!("{} 21 SHOT DOWN", ac.call))
+        } else if lost >= if siege { 10 } else { 8 } {
+            Some(if zombie {
+                format!("THE HORDE OVERRAN JACKAL ON WAVE {wv}")
+            } else if siege {
+                format!("COMPOUND OVERRUN ON WAVE {wv}")
+            } else {
+                "JACKAL COMBAT INEFFECTIVE".to_string()
+            })
+        } else if standing == 0 && lost > 0 {
+            Some(if zombie {
+                format!("THE HORDE OVERRAN JACKAL ON WAVE {wv}")
+            } else if siege {
+                format!("JACKAL WIPED OUT ON WAVE {wv}")
+            } else {
+                "JACKAL COMBAT INEFFECTIVE".to_string()
+            })
+        } else {
+            None
+        };
+        if let Some(r) = reason {
+            self.end_reason = Some(r);
+            self.transition(GameState::End);
+        }
     }
 
     pub fn step(&mut self, dt: f32, input: &InputState, aspect: f32) -> CameraFrame {
@@ -409,7 +624,10 @@ impl SimWorld {
             self.time += dt;
             self.update_orbit(dt);
 
-            for (ws, w) in self.weapon_states.iter_mut().zip(WEAPONS_CORE.iter()) {
+            // Tick the airframe's five slots (`updateWeapons`, index.html:19494).
+            let ac = &AIRCRAFT[self.ac_idx.min(AIRCRAFT.len() - 1)];
+            let load = loadout_for(ac);
+            for (ws, w) in self.weapon_states.iter_mut().zip(load.iter()) {
                 ws.cool = (ws.cool - dt).max(0.0);
                 if ws.reload > 0.0 {
                     ws.reload -= dt;
@@ -431,39 +649,70 @@ impl SimWorld {
 
             let map_full = &MAPS_FULL[self.map_idx.min(MAPS_FULL.len() - 1)];
             let [obj_x, obj_z] = map_full.layout.compound;
+            let cam_pos = [
+                self.orbit.cx + self.orbit.angle.cos() * self.orbit.radius,
+                self.orbit.alt,
+                self.orbit.cz + self.orbit.angle.sin() * self.orbit.radius,
+            ];
             self.structures.step(dt);
-            step_humans(&mut self.humans, dt, obj_x, obj_z, &self.terrain);
+
+            let (inf_events, inf_out) = step_humans(
+                &mut self.humans, dt, self.diff_idx, obj_x, obj_z, cam_pos,
+                &self.terrain, &mut self.rng,
+            );
+            self.friendly_kia += inf_out.friendly_kia;
+            self.enemy_kia += inf_out.enemy_kia;
+            for ev in inf_events {
+                match ev {
+                    InfantryEvent::Fire(f) => {
+                        if f.visible {
+                            let speed = if f.heavy { 700.0 } else { 850.0 };
+                            self.fx.spawn_tracer(f.from, f.to, speed, f.color);
+                        }
+                    }
+                    InfantryEvent::SamLaunch { x, y, z } => {
+                        let camdist = ((cam_pos[0] - x).powi(2) + (cam_pos[2] - z).powi(2)).sqrt();
+                        self.sams.push(EnemySam {
+                            x, y, z,
+                            vx: 0.0, vy: 60.0, vz: 0.0,
+                            t: 0.0,
+                            dur: (camdist / 380.0).clamp(3.2, 7.0),
+                            decoy: None,
+                        });
+                    }
+                }
+            }
+
             step_vehicles(&mut self.vehicles, dt, obj_x, obj_z, &self.terrain);
             for h in &mut self.helos {
                 h.step(dt, obj_x, obj_z, &self.terrain);
             }
 
             let mut collapses: Vec<CollapseEvent> = Vec::new();
-            let laser = Some([self.orbit.aim_x, self.terrain.surf_h(self.orbit.aim_x, self.orbit.aim_z), self.orbit.aim_z]);
+            let laser = Some([
+                self.orbit.aim_x,
+                self.terrain.surf_h(self.orbit.aim_x, self.orbit.aim_z),
+                self.orbit.aim_z,
+            ]);
             let dets = step_guided(
                 &mut self.guided, dt, laser,
                 &mut self.terrain, &mut self.structures, &mut self.humans,
                 &mut self.vehicles, &mut self.helos, &mut collapses,
             );
             for det in dets {
-                self.fx.spawn_explosion(det.x, det.y, det.z, det.radius, &mut self.rng);
-                self.score += det.score_gain;
-                self.kills += det.kills;
-                self.director.register_kill(det.kills + det.v_kills, det.score_gain);
-                self.orbit.shake = (self.orbit.shake + det.shake).min(14.0);
-                self.flash = self.flash.max(det.flash);
-                if det.kills > 0 || det.v_kills > 0 {
-                    self.hit_fx = 1.0;
-                }
+                self.on_detonation(det);
+            }
+            let arc_dets = step_arcs(
+                &mut self.arcs, dt,
+                &mut self.terrain, &mut self.structures, &mut self.humans,
+                &mut self.vehicles, &mut self.helos, &mut collapses,
+            );
+            for det in arc_dets {
+                self.on_detonation(det);
             }
             self.fx.step(dt);
             self.director.step(dt);
 
-            let cam_pos = [
-                self.orbit.cx + self.orbit.angle.cos() * self.orbit.radius,
-                self.orbit.alt,
-                self.orbit.cz + self.orbit.angle.sin() * self.orbit.radius,
-            ];
             let sam_hits = step_sams(&mut self.sams, dt, cam_pos);
             if sam_hits > 0 && self.state == GameState::Play {
                 let ac = &AIRCRAFT[self.ac_idx.min(AIRCRAFT.len() - 1)];
@@ -471,6 +720,7 @@ impl SimWorld {
                 self.hit_fx = 1.0;
                 self.static_fx = 1.0;
                 if self.integrity <= 0.0 {
+                    self.end_reason = Some(format!("{} 21 SHOT DOWN", ac.call));
                     self.transition(GameState::End);
                 }
             }
@@ -481,11 +731,16 @@ impl SimWorld {
                     &mut self.humans, &mut self.vehicles, &mut self.helos,
                 ) {
                     self.score += ev.bonus_score;
-                    self.last_banner = Some(ev.banner);
+                    self.last_banner = Some(ev.banner.clone());
+                    if ev.rearm {
+                        self.rearm_after_wave();
+                    }
                     if ev.victory {
+                        self.end_reason = Some(ev.banner);
                         self.transition(GameState::End);
                     }
                 }
+                self.check_loss();
             }
 
             self.flash = (self.flash - dt * 2.5).max(0.0);
@@ -512,6 +767,7 @@ impl SimWorld {
 
     fn update_orbit(&mut self, dt: f32) {
         let ac = &AIRCRAFT[self.ac_idx.min(AIRCRAFT.len() - 1)];
+        let target_fov = zoom_fov_deg(self.active_weapon().fov, self.zoom_idx).to_radians();
         let o = &mut self.orbit;
         let dc = ((o.tcx - o.cx).powi(2) + (o.tcz - o.cz).powi(2)).sqrt();
         if dc > 0.5 {
@@ -525,8 +781,6 @@ impl SimWorld {
         o.shake = (o.shake - dt * 2.8).max(0.0);
         o.recoil = (o.recoil - dt * 6.0).max(0.0);
 
-        let w = &WEAPONS_CORE[self.weapon_idx.min(WEAPONS_CORE.len() - 1)];
-        let target_fov = zoom_fov_deg(w.fov, self.zoom_idx).to_radians();
         o.fov_rad += (target_fov - o.fov_rad) * (dt * 8.0).min(1.0);
     }
 
@@ -590,5 +844,75 @@ mod tests {
     fn fixed_dt_keeps_30fps_accurate() {
         let mut pacer = FramePacer::new(FpsCap::Fps30);
         assert_eq!(pacer.advance_sim(1.0 / 30.0), 2);
+    }
+
+    #[test]
+    fn mission_create_uses_airframe_loadout_and_full_squad() {
+        let mut sim = SimWorld::new(FpsCap::Fps60);
+        sim.start_mission(GameModeKind::Siege, 0, 2, 1);
+        assert_eq!(sim.state, GameState::Play);
+        assert_eq!(sim.waves.mode, GameModeKind::Siege);
+        assert_eq!(sim.humans.iter().filter(|h| h.team == Team::Friendly && h.alive).count(), SQUAD_N);
+        let ac = &AIRCRAFT[2];
+        assert_eq!(sim.weapon_idx, 1);
+        assert_eq!(sim.active_weapon().key, ac.weapons[1]);
+        assert_eq!(sim.active_weapon().key, "hydra");
+        assert_eq!(sim.weapon_states.len(), 5);
+    }
+
+    #[test]
+    fn try_fire_decrements_active_slot_ammo_and_spawns_round() {
+        let mut sim = SimWorld::new(FpsCap::Fps60);
+        sim.start_mission(GameModeKind::Siege, 0, 0, 1);
+        sim.weapon_idx = 1; // Bofors on AC-130U, mag 4
+        let cam = sim.compute_camera(1.6);
+        let before = sim.weapon_states[1].ammo;
+        assert!(sim.try_fire(&cam));
+        assert_eq!(sim.weapon_states[1].ammo, before - 1);
+        assert_eq!(sim.arcs.len(), 1);
+        assert!(sim.try_fire(&cam) == false, "cooldown blocks immediate refire");
+
+        // Belt-fed slot 0 uses heat rather than a magazine.
+        sim.weapon_idx = 0;
+        let cam = sim.compute_camera(1.6);
+        assert!(sim.try_fire(&cam));
+        assert!(sim.weapon_states[0].heat > 0.0);
+        assert_eq!(sim.weapon_states[0].ammo, 0);
+    }
+
+    #[test]
+    fn stinger_requires_an_aa_target() {
+        let mut sim = SimWorld::new(FpsCap::Fps60);
+        sim.start_mission(GameModeKind::Siege, 0, 2, 1); // AH-64E
+        sim.weapon_idx = 4; // stinger
+        let ax = sim.orbit.aim_x;
+        let az = sim.orbit.aim_z;
+        let mut cam = sim.compute_camera(1.6);
+        assert!(!sim.try_fire(&cam), "no helo in reticle");
+
+        let terrain = &sim.terrain;
+        let mut helo = EnemyHelo::spawn_hind(999, ax, az, terrain, 1);
+        helo.x = ax;
+        helo.z = az;
+        sim.helos.push(helo);
+        cam = sim.compute_camera(1.6);
+        assert!(sim.try_fire(&cam), "stinger locks onto helo near reticle");
+        assert_eq!(sim.guided.len(), 1);
+        assert_eq!(sim.guided[0].aa_helo_id, Some(999));
+    }
+
+    #[test]
+    fn wave_clear_rearms_rack_flares_and_restores_integrity() {
+        let mut sim = SimWorld::new(FpsCap::Fps60);
+        sim.start_mission(GameModeKind::Siege, 0, 0, 1);
+        sim.weapon_states[1].ammo = 0;
+        sim.weapon_states[1].reload = 2.0;
+        sim.flares = 0;
+        sim.integrity = 40.0;
+        sim.rearm_after_wave();
+        assert_eq!(sim.weapon_states[1].ammo, 4);
+        assert_eq!(sim.weapon_states[1].reload, 0.0);
+        assert_eq!(sim.flares, AIRCRAFT[0].flares);
+        assert_eq!(sim.integrity, 50.0);
     }
 }

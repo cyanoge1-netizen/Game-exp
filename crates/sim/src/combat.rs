@@ -33,6 +33,73 @@ pub struct GuidedRound {
 }
 
 #[derive(Debug, Clone)]
+pub struct ArcRound {
+    pub sx: f32,
+    pub sy: f32,
+    pub sz: f32,
+    pub tx: f32,
+    pub ty: f32,
+    pub tz: f32,
+    pub apex: f32,
+    pub t: f32,
+    pub t_total: f32,
+    pub blast_r: f32,
+    pub dmg: f32,
+    pub vdmg: [f32; 3],
+    pub bdmg: f32,
+    pub shake: f32,
+    pub flash: f32,
+}
+
+impl ArcRound {
+    /// Player-fired shell/rocket (`tryFire`: `shot.T = dist / W.speed`).
+    pub fn from_weapon(spec: &WeaponSpec, from: [f32; 3], target: [f32; 3], apex: f32) -> Self {
+        let dx = target[0] - from[0];
+        let dy = target[1] - from[1];
+        let dz = target[2] - from[2];
+        let dist = (dx * dx + dy * dy + dz * dz).sqrt().max(1.0);
+        Self {
+            sx: from[0], sy: from[1], sz: from[2],
+            tx: target[0], ty: target[1], tz: target[2],
+            apex,
+            t: 0.0,
+            t_total: (dist / spec.speed.max(1.0)).max(0.02),
+            blast_r: spec.blast_r,
+            dmg: spec.dmg,
+            vdmg: spec.vdmg,
+            bdmg: spec.bdmg,
+            shake: spec.shake,
+            flash: spec.flash,
+        }
+    }
+
+    /// `launchArc({sx,sy,sz,tx,ty,tz,apex,speed})`: `T = max(.25, (d + apex*1.2)/speed)`.
+    pub fn from_arc(from: [f32; 3], target: [f32; 3], apex: f32, speed: f32, blast_r: f32, dmg: f32, vdmg: [f32; 3], bdmg: f32, shake: f32, flash: f32) -> Self {
+        let dx = target[0] - from[0];
+        let dy = target[1] - from[1];
+        let dz = target[2] - from[2];
+        let d = (dx * dx + dy * dy + dz * dz).sqrt().max(1.0);
+        Self {
+            sx: from[0], sy: from[1], sz: from[2],
+            tx: target[0], ty: target[1], tz: target[2],
+            apex,
+            t: 0.0,
+            t_total: ((d + apex * 1.2) / speed.max(1.0)).max(0.25),
+            blast_r, dmg, vdmg, bdmg, shake, flash,
+        }
+    }
+
+    pub fn pos(&self) -> [f32; 3] {
+        let k = (self.t / self.t_total).clamp(0.0, 1.0);
+        [
+            self.sx + (self.tx - self.sx) * k,
+            self.sy + (self.ty - self.sy) * k + 4.0 * self.apex * k * (1.0 - k),
+            self.sz + (self.tz - self.sz) * k,
+        ]
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct EnemySam {
     pub x: f32,
     pub y: f32,
@@ -272,6 +339,42 @@ pub fn step_guided(
             dets.push(apply_detonation(
                 pos[0], pos[1], pos[2],
                 m.blast_r, m.dmg, m.vdmg, m.bdmg, m.shake, m.flash,
+                terrain, structures, humans, vehicles, helos, collapses,
+            ));
+        }
+    }
+    dets
+}
+
+/// Step unguided rockets/shells (`shells` + arc rounds, `index.html:15266-15320`,
+/// `19590-19605`). Player shells travel ballistically to the reticle target; the
+/// explosion is applied on arrival, matching `detonate` timing.
+#[allow(clippy::too_many_arguments)]
+pub fn step_arcs(
+    arcs: &mut Vec<ArcRound>,
+    dt: f32,
+    terrain: &mut Terrain,
+    structures: &mut StructureWorld,
+    humans: &mut [Human],
+    vehicles: &mut [Vehicle],
+    helos: &mut [EnemyHelo],
+    collapses: &mut Vec<CollapseEvent>,
+) -> Vec<DetonationEvent> {
+    let mut dets = Vec::new();
+    let mut i = arcs.len();
+    while i > 0 {
+        i -= 1;
+        let hit = {
+            let a = &mut arcs[i];
+            a.t += dt;
+            let p = a.pos();
+            a.t >= a.t_total || p[1] <= terrain.surf_h(p[0], p[2]) + 0.2
+        };
+        if hit {
+            let a = arcs.swap_remove(i);
+            dets.push(apply_detonation(
+                a.tx, a.ty, a.tz,
+                a.blast_r, a.dmg, a.vdmg, a.bdmg, a.shake, a.flash,
                 terrain, structures, humans, vehicles, helos, collapses,
             ));
         }

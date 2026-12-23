@@ -2,7 +2,8 @@
 //! Honors `hud_dpr = 1.0` on touch devices (`RenderConfig::hud_dpr`).
 
 use glow::{Buffer, Context, HasContext, NativeProgram, NativeVertexArray};
-use spectre_sim::constants::{WEAPONS_CORE, ZOOMS};
+use spectre_sim::constants::{AIRCRAFT, ZOOMS};
+use spectre_sim::ordnance::loadout_weapon;
 use spectre_sim::{FpsCap, GameState, SensorMode, SimWorld};
 
 use crate::renderer::{BloomMode, RenderConfig};
@@ -214,12 +215,14 @@ impl HudRenderer {
                 let total_w = rack_w * 5.0 + 4.0 * 8.0;
                 let rx0 = (win_w - total_w) * 0.5;
                 let ry = win_h - 56.0;
+                let ac = &AIRCRAFT[sim.ac_idx.min(AIRCRAFT.len() - 1)];
                 for i in 0..5 {
                     let rx = rx0 + i as f32 * (rack_w + 8.0);
                     let active = sim.weapon_idx == i;
+                    let w = loadout_weapon(ac, i);
                     self.fill_rect(rx, ry, rack_w, 40.0, SCRIM);
                     self.stroke_rect(rx, ry, rack_w, 40.0, if active { 2.5 } else { 1.0 }, if active { AMBER } else { PHOS_DIM });
-                    self.draw_text(rx + 8.0, ry + 13.0, 1.8, WEAPONS_CORE[i].name, if active { AMBER } else { PHOS });
+                    self.draw_text(rx + 8.0, ry + 13.0, 1.8, w.name, if active { AMBER } else { PHOS });
                 }
             }
             GameState::Pause => {
