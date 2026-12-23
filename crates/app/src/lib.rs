@@ -1,7 +1,11 @@
 //! Library entry point exporting `android_main` into `libspectre_app.so` (cdylib).
 
+pub mod audio;
+pub mod hud;
 pub mod lb_client;
+pub mod meshes;
 pub mod renderer;
+pub mod textures;
 
 #[cfg(target_os = "android")]
 mod android_entry {
@@ -11,9 +15,12 @@ mod android_entry {
     use android_activity::input::{InputEvent, MotionAction};
     use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
     use khronos_egl as egl;
+    use spectre_sim::constants::ZOOMS;
     use spectre_sim::leaderboard::LocalLeaderboard;
+    use spectre_sim::progression::LockerSave;
     use spectre_sim::{FpsCap, GameState, InputState, SimWorld};
 
+    use crate::hud::{HudAction, HudRenderer};
     use crate::lb_client::{LeaderboardClient, RemoteLbConfig};
     use crate::renderer::{BloomMode, RenderConfig, Renderer};
 
@@ -85,14 +92,18 @@ mod android_entry {
                 .with_tag("SpectreOverwatch"),
         );
 
+        let data_dir = app.internal_data_path();
         let mut sim = SimWorld::new(FpsCap::Fps60);
-        let mut _lb = app
-            .internal_data_path()
-            .map(|p| LocalLeaderboard::load_from_dir(&p))
+        let mut lb = data_dir
+            .as_ref()
+            .map(|p| LocalLeaderboard::load_from_dir(p))
             .unwrap_or_default();
+        if let Some(p) = data_dir.as_ref() {
+            sim.locker = LockerSave::load_from_dir(p);
+        }
         let mut lb_client = LeaderboardClient::new(RemoteLbConfig::from_env());
         if lb_client.is_online_configured() {
-            let _ = lb_client.flush(&mut _lb);
+            let _ = lb_client.flush(&mut lb);
         }
 
         let mut egl_state: Option<EglState> = None;
@@ -157,36 +168,122 @@ mod android_entry {
                         sim.pacer.on_resize();
                     }
                 }
-                PollEvent::Main(MainEvent::Pause) => sim.transition(GameState::Pause),
+                PollEvent::Main(MainEvent::Pause) => {
+                    sim.transition(GameState::Pause);
+                    if let Some(p) = data_dir.as_ref() {
+                        let _ = sim.locker.save_to_dir(p);
+                        let _ = lb.save_to_dir(p);
+                    }
+                }
                 PollEvent::Main(MainEvent::Resume { .. }) => {
                     sim.transition(GameState::Play);
                     last_tick = Instant::now();
                 }
-                PollEvent::Main(MainEvent::Destroy) => running = false,
+                PollEvent::Main(MainEvent::Destroy) => {
+                    if let Some(p) = data_dir.as_ref() {
+                        let _ = sim.locker.save_to_dir(p);
+                        let _ = lb.save_to_dir(p);
+                    }
+                    running = false;
+                }
                 _ => {}
             });
 
             if let Ok(mut iter) = app.input_events_iter() {
                 while iter.next(|ev| match ev {
                     InputEvent::MotionEvent(me) => {
+                        if me.pointer_count() == 0 {
+                            return InputStatus::Unhandled;
+                        }
                         let p = me.pointer_at_index(0);
+                        let (px, py) = (p.x(), p.y());
+                        let (win_w, win_h) = egl_state
+                            .as_ref()
+                            .map(|es| (es.width as f32, es.height as f32))
+                            .unwrap_or((1280.0, 720.0));
                         match me.action() {
                             MotionAction::Down => {
-                                last_touch = Some((p.x(), p.y()));
-                                if sim.state == GameState::Brief {
-                                    sim.transition(GameState::Play);
+                                match HudRenderer::hit_test(sim.state, px, py, win_w, win_h) {
+                                    HudAction::StartPlay => {
+                                        sim.transition(GameState::Play);
+                                        last_touch = None;
+                                    }
+                                    HudAction::TogglePause => {
+                                        let next = if sim.state == GameState::Pause {
+                                            GameState::Play
+                                        } else {
+                                            GameState::Pause
+                                        };
+                                        sim.transition(next);
+                                        input.firing = false;
+                                        last_touch = None;
+                                    }
+                                    HudAction::FireHold => {
+                                        input.firing = true;
+                                        last_touch = None;
+                                    }
+                                    HudAction::CycleMode => {
+                                        sim.mode = sim.mode.next();
+                                        sim.pacer.on_resize();
+                                        last_touch = None;
+                                    }
+                                    HudAction::CycleZoom => {
+                                        sim.zoom_idx = (sim.zoom_idx + 1) % ZOOMS.len();
+                                        last_touch = None;
+                                    }
+                                    HudAction::SelectWeapon(idx) => {
+                                        sim.weapon_idx = idx;
+                                        last_touch = None;
+                                    }
+                                    HudAction::CycleFpsCap => {
+                                        sim.pacer.cap = match sim.pacer.cap {
+                                            FpsCap::Fps30 => FpsCap::Fps60,
+                                            FpsCap::Fps60 => FpsCap::Unlimited,
+                                            FpsCap::Unlimited => FpsCap::Fps30,
+                                        };
+                                        sim.pacer.on_resize();
+                                    }
+                                    HudAction::CycleShadowRes => {
+                                        if let (Some(r), Some(es)) = (renderer.as_mut(), egl_state.as_ref()) {
+                                            r.cfg.shadow_res = match r.cfg.shadow_res {
+                                                0 => 512,
+                                                512 => 1024,
+                                                1024 => 2048,
+                                                _ => 0,
+                                            };
+                                            unsafe { let _ = r.resize(es.width, es.height); }
+                                            sim.pacer.on_resize();
+                                        }
+                                    }
+                                    HudAction::CycleBloom => {
+                                        if let (Some(r), Some(es)) = (renderer.as_mut(), egl_state.as_ref()) {
+                                            r.cfg.bloom_mode = match r.cfg.bloom_mode {
+                                                BloomMode::Off => BloomMode::Half,
+                                                BloomMode::Half => BloomMode::Full,
+                                                BloomMode::Full => BloomMode::Off,
+                                            };
+                                            unsafe { let _ = r.resize(es.width, es.height); }
+                                            sim.pacer.on_resize();
+                                        }
+                                    }
+                                    HudAction::None => {
+                                        last_touch = Some((px, py));
+                                    }
                                 }
                                 InputStatus::Handled
                             }
                             MotionAction::Move => {
-                                if let Some((lx, ly)) = last_touch {
-                                    input.slew_dx_px += p.x() - lx;
-                                    input.slew_dy_px += p.y() - ly;
+                                if !input.firing {
+                                    if let Some((lx, ly)) = last_touch {
+                                        input.slew_dx_px += px - lx;
+                                        input.slew_dy_px += py - ly;
+                                    }
+                                    last_touch = Some((px, py));
                                 }
-                                last_touch = Some((p.x(), p.y()));
                                 InputStatus::Handled
                             }
                             MotionAction::Up | MotionAction::Cancel => {
+                                input.firing = false;
                                 last_touch = None;
                                 InputStatus::Handled
                             }
@@ -203,7 +300,7 @@ mod android_entry {
 
             let (should_render, sleep_hint) = sim.pacer.begin_frame(sim.state, raw_dt);
             if should_render {
-                let (Some(es), Some(r)) = (egl_state.as_ref(), renderer.as_ref()) else {
+                let (Some(es), Some(r)) = (egl_state.as_ref(), renderer.as_mut()) else {
                     continue;
                 };
                 let aspect = es.width.max(1) as f32 / es.height.max(1) as f32;
@@ -215,7 +312,7 @@ mod android_entry {
                     input.slew_dy_px = 0.0;
                 }
                 unsafe {
-                    r.render_frame(&sim, &cam);
+                    r.render_frame(&mut sim, &cam);
                 }
                 es.swap();
             } else if let Some(dur) = sleep_hint {

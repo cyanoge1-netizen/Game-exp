@@ -3,14 +3,29 @@
 //! - Configurable `shadow_res` (0 = off, 512 default on mobile, 1024, 2048)
 //! - Configurable `bloom_mode` (Off / Half = 3 passes / Full = 6 passes)
 //! - Configurable `render_scale` + `hud_dpr = 1.0` on touch
+//! Now renders real terrain, town buildings (with live BSTATE collapse), procedural noise textures,
+//! and dynamic entities (friendly/enemy troops, vehicles, helicopters, guided rounds).
 
 use glam::Mat4;
-use glow::{Context, HasContext, NativeFramebuffer, NativeProgram, NativeRenderbuffer, NativeTexture, NativeVertexArray, PixelUnpackData};
+use glow::{
+    Buffer, Context, HasContext, NativeFramebuffer, NativeProgram, NativeRenderbuffer, NativeTexture,
+    NativeVertexArray, PixelUnpackData,
+};
 use spectre_sim::constants::{
     sun_dir, DEFAULT_SHADOW_RES_MOBILE, FOG_COLOR_THERMAL, FOG_COLOR_TV, FOG_DENSITY_THERMAL,
     FOG_DENSITY_TV, GND_COLOR, HUD_DPR_TOUCH, SKY_COLOR, SUN_COLOR,
 };
+use spectre_sim::maps::MAPS_FULL;
+use spectre_sim::structures::BSTATE_DIM;
 use spectre_sim::{CameraFrame, SimWorld};
+
+use crate::hud::HudRenderer;
+use crate::meshes::{
+    build_buildings_mesh, build_terrain_mesh, push_entity_box, push_helo_mesh, push_human_mesh,
+    push_particle_mesh, push_shock_ring, push_tracer_mesh, push_vehicle_mesh, MeshData,
+    VERTEX_FLOATS,
+};
+use crate::textures::{build_detail_rgba, build_grain_rgba, TEX_DIM};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -59,6 +74,75 @@ struct ShadowTarget {
     res: u32,
 }
 
+struct GpuMesh {
+    vao: NativeVertexArray,
+    vbo: Buffer,
+    ebo: Buffer,
+    index_count: i32,
+}
+
+impl GpuMesh {
+    unsafe fn new(gl: &Context, usage: u32) -> Result<Self, String> {
+        let vao = gl.create_vertex_array()?;
+        let vbo = gl.create_buffer()?;
+        let ebo = gl.create_buffer()?;
+        let stride = (VERTEX_FLOATS * std::mem::size_of::<f32>()) as i32;
+        gl.bind_vertex_array(Some(vao));
+        gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+        gl.buffer_data_size(glow::ARRAY_BUFFER, 0, usage);
+        gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ebo));
+        gl.buffer_data_size(glow::ELEMENT_ARRAY_BUFFER, 0, usage);
+
+        // Matches `crates/app/src/shaders/lit.vert` verbatim:
+        // loc 0: a_pos (vec3), loc 1: a_nrm (vec3), loc 2: a_col (vec3), loc 3: a_heat (float), loc 4: a_bid (float)
+        gl.enable_vertex_attrib_array(0);
+        gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, stride, 0);
+        gl.enable_vertex_attrib_array(1);
+        gl.vertex_attrib_pointer_f32(1, 3, glow::FLOAT, false, stride, 12);
+        gl.enable_vertex_attrib_array(2);
+        gl.vertex_attrib_pointer_f32(2, 3, glow::FLOAT, false, stride, 24);
+        gl.enable_vertex_attrib_array(3);
+        gl.vertex_attrib_pointer_f32(3, 1, glow::FLOAT, false, stride, 36);
+        gl.enable_vertex_attrib_array(4);
+        gl.vertex_attrib_pointer_f32(4, 1, glow::FLOAT, false, stride, 40);
+        gl.bind_vertex_array(None);
+        Ok(Self { vao, vbo, ebo, index_count: 0 })
+    }
+
+    unsafe fn upload(&mut self, gl: &Context, data: &MeshData, usage: u32) {
+        gl.bind_vertex_array(Some(self.vao));
+        gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
+        let v_bytes = std::slice::from_raw_parts(
+            data.verts.as_ptr() as *const u8,
+            data.verts.len() * std::mem::size_of::<f32>(),
+        );
+        gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, v_bytes, usage);
+        gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.ebo));
+        let i_bytes = std::slice::from_raw_parts(
+            data.indices.as_ptr() as *const u8,
+            data.indices.len() * std::mem::size_of::<u32>(),
+        );
+        gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, i_bytes, usage);
+        self.index_count = data.indices.len() as i32;
+        gl.bind_vertex_array(None);
+    }
+
+    unsafe fn draw(&self, gl: &Context) {
+        if self.index_count <= 0 {
+            return;
+        }
+        gl.bind_vertex_array(Some(self.vao));
+        gl.draw_elements(glow::TRIANGLES, self.index_count, glow::UNSIGNED_INT, 0);
+        gl.bind_vertex_array(None);
+    }
+
+    unsafe fn destroy(self, gl: &Context) {
+        gl.delete_buffer(self.vbo);
+        gl.delete_buffer(self.ebo);
+        gl.delete_vertex_array(self.vao);
+    }
+}
+
 pub struct Renderer {
     gl: Context,
     pub cfg: RenderConfig,
@@ -81,6 +165,12 @@ pub struct Renderer {
     detail_tex: NativeTexture,
     grain_tex: NativeTexture,
     bstate_tex: NativeTexture,
+    terrain_mesh: GpuMesh,
+    buildings_mesh: GpuMesh,
+    dynamic_mesh: GpuMesh,
+    dynamic_scratch: MeshData,
+    hud: HudRenderer,
+    uploaded_map_idx: Option<usize>,
 }
 
 impl Renderer {
@@ -95,12 +185,27 @@ impl Renderer {
         let comp_prog = compile_program(&gl, fsq_vs, include_str!("shaders/comp.frag"))?;
         let fsq_vao = gl.create_vertex_array()?;
 
-        // TODO(port): replace 1x1 stubs with procedural noise textures from index.html:4717+
-        let detail_tex = make_rgba8_tex(&gl, 1, 1, &[128, 128, 128, 255])?;
-        let grain_tex = make_rgba8_tex(&gl, 1, 1, &[128, 128, 128, 255])?;
-        // TODO(port): stream live 128x128 BSTATE texture from sim (index.html:16024-16031)
-        let bstate_init = vec![255u8; 128 * 128 * 4];
-        let bstate_tex = make_rgba8_tex(&gl, 128, 128, &bstate_init)?;
+        // Real 256x256 procedural noise & sensor grain textures from index.html:4780-4820.
+        let detail_rgba = build_detail_rgba();
+        let detail_tex = make_rgba8_tex(&gl, TEX_DIM, TEX_DIM, &detail_rgba, glow::LINEAR, glow::REPEAT)?;
+        let grain_rgba = build_grain_rgba(0x5EED_CAFE);
+        let grain_tex = make_rgba8_tex(&gl, TEX_DIM, TEX_DIM, &grain_rgba, glow::NEAREST, glow::REPEAT)?;
+
+        // Live 128x128 BSTATE texture updated whenever buildings collapse.
+        let bstate_init = vec![255u8; BSTATE_DIM * BSTATE_DIM * 4];
+        let bstate_tex = make_rgba8_tex(
+            &gl,
+            BSTATE_DIM as i32,
+            BSTATE_DIM as i32,
+            &bstate_init,
+            glow::NEAREST,
+            glow::CLAMP_TO_EDGE,
+        )?;
+
+        let terrain_mesh = GpuMesh::new(&gl, glow::STATIC_DRAW)?;
+        let buildings_mesh = GpuMesh::new(&gl, glow::STATIC_DRAW)?;
+        let dynamic_mesh = GpuMesh::new(&gl, glow::DYNAMIC_DRAW)?;
+        let hud = HudRenderer::new(&gl)?;
 
         let mut r = Self {
             gl,
@@ -124,6 +229,12 @@ impl Renderer {
             detail_tex,
             grain_tex,
             bstate_tex,
+            terrain_mesh,
+            buildings_mesh,
+            dynamic_mesh,
+            dynamic_scratch: MeshData::default(),
+            hud,
+            uploaded_map_idx: None,
         };
         r.resize(win_w, win_h)?;
         Ok(r)
@@ -154,19 +265,82 @@ impl Renderer {
             self.b1 = Some(make_color_target(&self.gl, bw, bh, false)?);
             self.b2 = Some(make_color_target(&self.gl, bw, bh, false)?);
         }
-        // Keep a 1x1 dummy depth texture when shadows are disabled so sampler2DShadow stays complete.
         self.shadow = Some(make_shadow_target(&self.gl, self.cfg.shadow_res)?);
         Ok(())
     }
 
+    unsafe fn sync_world(&mut self, sim: &mut SimWorld) {
+        if self.uploaded_map_idx != Some(sim.map_idx) || sim.world_dirty {
+            let map = &MAPS_FULL[sim.map_idx.min(MAPS_FULL.len() - 1)];
+            let t_mesh = build_terrain_mesh(map, &sim.terrain);
+            self.terrain_mesh.upload(&self.gl, &t_mesh, glow::STATIC_DRAW);
+            let b_mesh = build_buildings_mesh(&sim.structures);
+            self.buildings_mesh.upload(&self.gl, &b_mesh, glow::STATIC_DRAW);
+            self.uploaded_map_idx = Some(sim.map_idx);
+            sim.world_dirty = false;
+        }
+        if sim.structures.bstate_dirty {
+            self.gl.bind_texture(glow::TEXTURE_2D, Some(self.bstate_tex));
+            self.gl.tex_sub_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                0,
+                0,
+                BSTATE_DIM as i32,
+                BSTATE_DIM as i32,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                PixelUnpackData::Slice(Some(&sim.structures.bstate_rgba)),
+            );
+            sim.structures.bstate_dirty = false;
+        }
+
+        // Rebuild dynamic multi-part entity meshes + FX particles, tracers, and shockwave rings.
+        let dyn_m = &mut self.dynamic_scratch;
+        dyn_m.clear();
+        for h in &sim.humans {
+            if h.alive {
+                push_human_mesh(dyn_m, h);
+            }
+        }
+        for v in &sim.vehicles {
+            if v.alive {
+                push_vehicle_mesh(dyn_m, v);
+            }
+        }
+        for hl in &sim.helos {
+            if hl.alive {
+                push_helo_mesh(dyn_m, hl, sim.time);
+            }
+        }
+        for m in &sim.guided {
+            push_entity_box(dyn_m, m.x, m.y, m.z, 1.2, 1.2, 1.2, [1.0, 0.9, 0.6], 1.5);
+        }
+        for p in &sim.fx.particles {
+            push_particle_mesh(dyn_m, p);
+        }
+        for t in &sim.fx.tracers {
+            push_tracer_mesh(dyn_m, t);
+        }
+        for ring in &sim.fx.rings {
+            push_shock_ring(dyn_m, ring);
+        }
+        self.dynamic_mesh.upload(&self.gl, &self.dynamic_scratch, glow::DYNAMIC_DRAW);
+    }
+
     /// # Safety
     /// Requires a current GLES 3.0 context.
-    pub unsafe fn render_frame(&self, sim: &SimWorld, cam: &CameraFrame) {
+    pub unsafe fn render_frame(&mut self, sim: &mut SimWorld, cam: &CameraFrame) {
+        self.sync_world(sim);
+
         let gl = &self.gl;
         let thermal = sim.mode.is_thermal();
         let fog_col = if thermal { FOG_COLOR_THERMAL } else { FOG_COLOR_TV };
         let fog_d = if thermal { FOG_DENSITY_THERMAL } else { FOG_DENSITY_TV }
             * (1150.0 / cam.dist.max(1.0)).clamp(0.3, 1.6);
+        let sun = sun_dir();
+        let svp = Mat4::orthographic_rh_gl(-700.0, 700.0, -700.0, 700.0, 100.0, 2600.0)
+            * Mat4::look_at_rh(cam.target + sun * 1000.0, cam.target, glam::Vec3::Y);
 
         // 1. Optional shadow pass
         if let Some(sh) = &self.shadow {
@@ -177,7 +351,12 @@ impl Renderer {
                 gl.depth_mask(true);
                 gl.clear(glow::DEPTH_BUFFER_BIT);
                 gl.use_program(Some(self.shadow_prog));
-                // TODO(port): draw chunk/entity meshes into shadow map (index.html:20522-20526)
+                let ident = Mat4::IDENTITY;
+                gl.uniform_matrix_4_f32_slice(gl.get_uniform_location(self.shadow_prog, "u_vp").as_ref(), false, svp.as_ref());
+                gl.uniform_matrix_4_f32_slice(gl.get_uniform_location(self.shadow_prog, "u_model").as_ref(), false, ident.as_ref());
+                bind_tex(gl, 2, self.bstate_tex, gl.get_uniform_location(self.shadow_prog, "u_bstate").as_ref());
+                self.buildings_mesh.draw(gl);
+                self.dynamic_mesh.draw(gl);
             }
         }
 
@@ -191,13 +370,12 @@ impl Renderer {
         gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
         gl.use_program(Some(self.lit_prog));
 
-        let sun = sun_dir();
         let ident = Mat4::IDENTITY;
         let shadow_on = self.cfg.shadow_res > 0;
         let texel = if shadow_on { 1.0 / self.cfg.shadow_res as f32 } else { 1.0 };
 
         gl.uniform_matrix_4_f32_slice(gl.get_uniform_location(self.lit_prog, "u_vp").as_ref(), false, cam.vp.as_ref());
-        gl.uniform_matrix_4_f32_slice(gl.get_uniform_location(self.lit_prog, "u_svp").as_ref(), false, ident.as_ref());
+        gl.uniform_matrix_4_f32_slice(gl.get_uniform_location(self.lit_prog, "u_svp").as_ref(), false, svp.as_ref());
         gl.uniform_matrix_4_f32_slice(gl.get_uniform_location(self.lit_prog, "u_model").as_ref(), false, ident.as_ref());
         gl.uniform_3_f32(gl.get_uniform_location(self.lit_prog, "u_cam").as_ref(), cam.pos.x, cam.pos.y, cam.pos.z);
         gl.uniform_3_f32(gl.get_uniform_location(self.lit_prog, "u_sunDir").as_ref(), sun.x, sun.y, sun.z);
@@ -207,6 +385,13 @@ impl Renderer {
         gl.uniform_3_f32_slice(gl.get_uniform_location(self.lit_prog, "u_fogCol").as_ref(), &fog_col);
         gl.uniform_1_f32(gl.get_uniform_location(self.lit_prog, "u_fogD").as_ref(), fog_d);
         gl.uniform_1_f32(gl.get_uniform_location(self.lit_prog, "u_thermal").as_ref(), if thermal { 1.0 } else { 0.0 });
+        gl.uniform_1_f32(gl.get_uniform_location(self.lit_prog, "u_heatAdd").as_ref(), 0.0);
+        gl.uniform_1_f32(gl.get_uniform_location(self.lit_prog, "u_heatMul").as_ref(), 1.0);
+        gl.uniform_1_f32(gl.get_uniform_location(self.lit_prog, "u_char").as_ref(), 0.0);
+        gl.uniform_1_f32(gl.get_uniform_location(self.lit_prog, "u_detailAmt").as_ref(), 0.65);
+        gl.uniform_1_f32(gl.get_uniform_location(self.lit_prog, "u_wet").as_ref(), 0.0);
+        gl.uniform_1_f32(gl.get_uniform_location(self.lit_prog, "u_tag").as_ref(), 0.0);
+        gl.uniform_1_i32(gl.get_uniform_location(self.lit_prog, "u_nl").as_ref(), 0);
         gl.uniform_1_f32(gl.get_uniform_location(self.lit_prog, "u_texel").as_ref(), texel);
         gl.uniform_1_f32(gl.get_uniform_location(self.lit_prog, "u_shadowOn").as_ref(), if shadow_on { 1.0 } else { 0.0 });
         bind_tex(gl, 0, self.detail_tex, gl.get_uniform_location(self.lit_prog, "u_detail").as_ref());
@@ -214,8 +399,10 @@ impl Renderer {
             bind_tex(gl, 1, sh.tex, gl.get_uniform_location(self.lit_prog, "u_shadow").as_ref());
         }
         bind_tex(gl, 2, self.bstate_tex, gl.get_uniform_location(self.lit_prog, "u_bstate").as_ref());
-        // TODO(port): draw terrain, water, fields, roads, craters, town chunks, vehicles, humans (index.html:20614-20639)
-        // TODO(port): draw instanced decals, rings, particles, streaks (index.html:20645-20847)
+
+        self.terrain_mesh.draw(gl);
+        self.buildings_mesh.draw(gl);
+        self.dynamic_mesh.draw(gl);
 
         // 3. Lightweight / toggleable bloom passes
         gl.disable(glow::DEPTH_TEST);
@@ -255,7 +442,9 @@ impl Renderer {
         gl.uniform_2_f32(gl.get_uniform_location(self.comp_prog, "u_res").as_ref(), self.win_w as f32, self.win_h as f32);
         gl.draw_arrays(glow::TRIANGLES, 0, 3);
         gl.bind_vertex_array(None);
-        // TODO(port): render phosphor-mono 2D HUD at `self.cfg.hud_dpr(sys_dpr)` (index.html:22506-24006)
+
+        // 5. Render phosphor-mono 2D HUD & touch controls (1.0 DPR on touch)
+        self.hud.draw(&self.gl, sim, &self.cfg, self.win_w as f32, self.win_h as f32);
     }
 
     unsafe fn fs_pass(&self, prog: NativeProgram, dst: Option<&ColorTarget>, src: NativeTexture, u_name: &str, v: (f32, f32)) {
@@ -318,7 +507,7 @@ unsafe fn compile_program(gl: &Context, vs_src: &str, fs_src: &str) -> Result<Na
     Ok(prog)
 }
 
-unsafe fn make_rgba8_tex(gl: &Context, w: i32, h: i32, pixels: &[u8]) -> Result<NativeTexture, String> {
+unsafe fn make_rgba8_tex(gl: &Context, w: i32, h: i32, pixels: &[u8], filter: u32, wrap: u32) -> Result<NativeTexture, String> {
     let tex = gl.create_texture()?;
     gl.bind_texture(glow::TEXTURE_2D, Some(tex));
     gl.tex_image_2d(
@@ -332,10 +521,10 @@ unsafe fn make_rgba8_tex(gl: &Context, w: i32, h: i32, pixels: &[u8]) -> Result<
         glow::UNSIGNED_BYTE,
         PixelUnpackData::Slice(Some(pixels)),
     );
-    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
-    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
-    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
-    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, filter as i32);
+    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, filter as i32);
+    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, wrap as i32);
+    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, wrap as i32);
     Ok(tex)
 }
 

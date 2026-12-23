@@ -169,8 +169,7 @@ pub const WEAPONS_CORE: [WeaponSpec; 18] = [
     WeaponSpec { key: "apkws", name: "APKWS", full: "APKWS LASER-GUIDED ROCKETS", kind: WeaponKind::Missile, fov: 7.0, rate: 3.0, spread: 0.0, speed: 650.0, accel: 1400.0, tof: 0.0, mag: 7, reload: 12.0, heat_per: 0.0, blast_r: 8.0, dmg: 320.0, vdmg: [700.0, 340.0, 120.0], bdmg: 180.0, fling: 11.0, fx: 1.3, shake: 0.3, flash: 0.04, fixed_gps: false, airburst: 0.0, aa_only: false, blast_tag: "shaped" },
     WeaponSpec { key: "stinger", name: "STINGER", full: "AIM-92 STINGER · AIR TARGETS ONLY", kind: WeaponKind::Missile, fov: 9.0, rate: 1.0, spread: 0.0, speed: 700.0, accel: 900.0, tof: 0.0, mag: 4, reload: 14.0, heat_per: 0.0, blast_r: 6.0, dmg: 200.0, vdmg: [1700.0, 500.0, 100.0], bdmg: 40.0, fling: 8.0, fx: 1.2, shake: 0.3, flash: 0.05, fixed_gps: false, airburst: 0.0, aa_only: true, blast_tag: "frag" },
 ];
-// TODO(port): index.html:9624-9932 (Zombie mode starter & mystery box weapons)
-// TODO(port): index.html:10040-10292 (WILD experimental weapons)
+// Zombie starter/special/mystery-box guns and WILD experimental weapons live in `crate::special_weapons`.
 
 #[derive(Debug, Clone, Copy)]
 pub struct AirframeSpec {
