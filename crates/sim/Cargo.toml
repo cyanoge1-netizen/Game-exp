@@ -1,0 +1,9 @@
+[package]
+name = "spectre-sim"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+glam.workspace = true
+serde.workspace = true
+serde_json.workspace = true

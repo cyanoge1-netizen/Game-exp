@@ -1,0 +1,31 @@
+[package]
+name = "spectre-app"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "spectre_app"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "spectre-app"
+path = "src/main.rs"
+
+[features]
+default = ["remote-leaderboard"]
+remote-leaderboard = ["dep:ureq"]
+
+[dependencies]
+spectre-sim = { path = "../sim" }
+glam.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+log.workspace = true
+glow = "0.14"
+ureq = { version = "2.12", default-features = false, features = ["tls", "json"], optional = true }
+
+[target.'cfg(target_os = "android")'.dependencies]
+android-activity = { version = "0.6", features = ["native-activity"] }
+android_logger = "0.14"
+ndk = "0.9"
+khronos-egl = { version = "6.0", features = ["dynamic"] }

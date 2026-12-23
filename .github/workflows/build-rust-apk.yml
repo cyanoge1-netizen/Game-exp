@@ -1,0 +1,130 @@
+name: Build Rust ARM64 APK (cargo-ndk)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "Cargo.toml"
+      - "crates/**"
+      - "rust-android/**"
+      - ".github/workflows/build-rust-apk.yml"
+
+env:
+  CARGO_TERM_COLOR: always
+  ANDROID_ABI: arm64-v8a
+  ANDROID_API: "24"
+
+jobs:
+  check-linux:
+    name: Host check & sim tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check workspace on Linux
+        run: cargo check --workspace
+      - name: Run simulation unit tests
+        run: cargo test -p spectre-sim
+
+  build-rust-apk:
+    name: Build & sign Rust ARM64 APK
+    needs: check-linux
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Ensure Android NDK r26+ is installed
+        id: ndk
+        run: |
+          NDK_DIR="$(ls -d "${ANDROID_HOME}/ndk/"* 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -z "${NDK_DIR}" ]; then
+            yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --install "ndk;26.3.11579264"
+            NDK_DIR="${ANDROID_HOME}/ndk/26.3.11579264"
+          fi
+          echo "ANDROID_NDK_HOME=${NDK_DIR}" >> "$GITHUB_ENV"
+          BUILD_TOOLS="$(ls -d "${ANDROID_HOME}/build-tools/"* | sort -V | tail -n 1)"
+          PLATFORM_JAR="$(ls "${ANDROID_HOME}/platforms/android-34/android.jar" 2>/dev/null || ls "${ANDROID_HOME}/platforms/"*/android.jar | sort -V | tail -n 1)"
+          echo "build_tools=${BUILD_TOOLS}" >> "$GITHUB_OUTPUT"
+          echo "platform_jar=${PLATFORM_JAR}" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare audio assets (without WebView HTML)
+        run: |
+          rm -rf build/rust_assets
+          mkdir -p build/rust_assets/audio build/rust_assets/sfx
+          if [ -d assets/audio ] && [ "$(ls -A assets/audio/*.ogg 2>/dev/null)" ]; then
+            cp assets/audio/*.ogg build/rust_assets/audio/
+          elif [ -f assets/audio_bundle.zip ]; then
+            unzip -o -q assets/audio_bundle.zip -d build/rust_assets/audio
+          fi
+          cp assets/sfx/*.ogg build/rust_assets/sfx/ 2>/dev/null || true
+
+      - name: Compile libspectre_app.so (arm64-v8a)
+        run: |
+          cargo ndk -t "${ANDROID_ABI}" -p "${ANDROID_API}" -o build/jniLibs \
+            build --release -p spectre-app --lib
+
+      - name: Package, align, and sign Rust APK
+        env:
+          BUILD_TOOLS: ${{ steps.ndk.outputs.build_tools }}
+          PLATFORM_JAR: ${{ steps.ndk.outputs.platform_jar }}
+        run: |
+          set -euo pipefail
+          rm -rf build/rust_apk
+          mkdir -p build/rust_apk/res_compiled build/rust_apk/lib/${ANDROID_ABI}
+          cp build/jniLibs/${ANDROID_ABI}/libspectre_app.so build/rust_apk/lib/${ANDROID_ABI}/
+
+          "${BUILD_TOOLS}/aapt2" compile --dir res -o build/rust_apk/res_compiled/res.zip
+          "${BUILD_TOOLS}/aapt2" link \
+            -I "${PLATFORM_JAR}" \
+            --manifest rust-android/AndroidManifest.xml \
+            -A build/rust_assets \
+            -0 .ogg \
+            -o build/rust_apk/unsigned.apk \
+            build/rust_apk/res_compiled/res.zip \
+            --auto-add-overlay
+
+          (cd build/rust_apk && zip -r -u unsigned.apk lib/)
+          "${BUILD_TOOLS}/zipalign" -f 4 build/rust_apk/unsigned.apk build/rust_apk/aligned.apk
+
+          keytool -genkeypair \
+            -keystore build/rust_apk/debug.keystore \
+            -storepass android \
+            -keypass android \
+            -alias androiddebugkey \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
+
+          "${BUILD_TOOLS}/apksigner" sign \
+            --ks build/rust_apk/debug.keystore \
+            --ks-pass pass:android \
+            --key-pass pass:android \
+            --ks-key-alias androiddebugkey \
+            --out build/SpectreOverwatch-rust-arm64-debug.apk \
+            build/rust_apk/aligned.apk
+
+          "${BUILD_TOOLS}/apksigner" verify --verbose build/SpectreOverwatch-rust-arm64-debug.apk | head -n 10
+
+      - name: Upload Rust APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SpectreOverwatch-rust-arm64-debug
+          path: build/SpectreOverwatch-rust-arm64-debug.apk
+          retention-days: 30

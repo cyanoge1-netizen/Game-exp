@@ -1,0 +1,226 @@
+//! Library entry point exporting `android_main` into `libspectre_app.so` (cdylib).
+
+pub mod lb_client;
+pub mod renderer;
+
+#[cfg(target_os = "android")]
+mod android_entry {
+    use std::ffi::c_void;
+    use std::time::{Duration, Instant};
+
+    use android_activity::input::{InputEvent, MotionAction};
+    use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
+    use khronos_egl as egl;
+    use spectre_sim::leaderboard::LocalLeaderboard;
+    use spectre_sim::{FpsCap, GameState, InputState, SimWorld};
+
+    use crate::lb_client::{LeaderboardClient, RemoteLbConfig};
+    use crate::renderer::{BloomMode, RenderConfig, Renderer};
+
+    struct EglState {
+        inst: egl::DynamicInstance<egl::EGL1_4>,
+        display: egl::Display,
+        context: egl::Context,
+        surface: egl::Surface,
+        width: i32,
+        height: i32,
+    }
+
+    impl EglState {
+        unsafe fn new(native_win: *mut c_void, width: i32, height: i32) -> Result<Self, String> {
+            let inst = egl::DynamicInstance::<egl::EGL1_4>::load_required().map_err(|e| e.to_string())?;
+            let display = inst.get_display(egl::DEFAULT_DISPLAY).ok_or("no EGL display")?;
+            inst.initialize(display).map_err(|e| e.to_string())?;
+            let attribs = [
+                egl::RED_SIZE, 8,
+                egl::GREEN_SIZE, 8,
+                egl::BLUE_SIZE, 8,
+                egl::ALPHA_SIZE, 8,
+                egl::DEPTH_SIZE, 24,
+                egl::RENDERABLE_TYPE, egl::OPENGL_ES3_BIT,
+                egl::NONE,
+            ];
+            let config = inst
+                .choose_first_config(display, &attribs)
+                .map_err(|e| e.to_string())?
+                .ok_or("no EGL ES3 config")?;
+            let ctx_attribs = [egl::CONTEXT_CLIENT_VERSION, 3, egl::NONE];
+            let context = inst
+                .create_context(display, config, None, &ctx_attribs)
+                .map_err(|e| e.to_string())?;
+            let surface = inst
+                .create_window_surface(display, config, native_win, None)
+                .map_err(|e| e.to_string())?;
+            inst.make_current(display, Some(surface), Some(surface), Some(context))
+                .map_err(|e| e.to_string())?;
+            let _ = inst.swap_interval(display, 0);
+            Ok(Self { inst, display, context, surface, width, height })
+        }
+
+        fn make_glow(&self) -> glow::Context {
+            unsafe {
+                glow::Context::from_loader_function(|sym| {
+                    self.inst.get_proc_address(sym).map_or(std::ptr::null(), |p| p as *const _)
+                })
+            }
+        }
+
+        fn swap(&self) {
+            let _ = self.inst.swap_buffers(self.display, self.surface);
+        }
+
+        unsafe fn destroy(self) {
+            let _ = self.inst.make_current(self.display, None, None, None);
+            let _ = self.inst.destroy_surface(self.display, self.surface);
+            let _ = self.inst.destroy_context(self.display, self.context);
+            let _ = self.inst.terminate(self.display);
+        }
+    }
+
+    #[no_mangle]
+    pub fn android_main(app: AndroidApp) {
+        android_logger::init_once(
+            android_logger::Config::default()
+                .with_max_level(log::LevelFilter::Info)
+                .with_tag("SpectreOverwatch"),
+        );
+
+        let mut sim = SimWorld::new(FpsCap::Fps60);
+        let mut _lb = app
+            .internal_data_path()
+            .map(|p| LocalLeaderboard::load_from_dir(&p))
+            .unwrap_or_default();
+        let mut lb_client = LeaderboardClient::new(RemoteLbConfig::from_env());
+        if lb_client.is_online_configured() {
+            let _ = lb_client.flush(&mut _lb);
+        }
+
+        let mut egl_state: Option<EglState> = None;
+        let mut renderer: Option<Renderer> = None;
+        let mut input = InputState { sensitivity: 1.0, ..Default::default() };
+        let mut last_touch: Option<(f32, f32)> = None;
+        let mut last_tick = Instant::now();
+        let mut running = true;
+
+        while running {
+            let timeout = if sim.state == GameState::Pause {
+                Some(Duration::from_millis(33))
+            } else {
+                Some(Duration::from_millis(1))
+            };
+
+            app.poll_events(timeout, |event| match event {
+                PollEvent::Main(MainEvent::InitWindow { .. }) => {
+                    if let Some(win) = app.native_window() {
+                        let w = win.width();
+                        let h = win.height();
+                        input.viewport_h_px = h as f32;
+                        unsafe {
+                            match EglState::new(win.ptr().as_ptr() as *mut c_void, w, h) {
+                                Ok(es) => {
+                                    let cfg = RenderConfig {
+                                        shadow_res: 512,
+                                        bloom_mode: BloomMode::Half,
+                                        render_scale: 1.0,
+                                        is_touch: true,
+                                    };
+                                    match Renderer::new(es.make_glow(), cfg, w, h) {
+                                        Ok(r) => {
+                                            egl_state = Some(es);
+                                            renderer = Some(r);
+                                            sim.pacer.on_resize();
+                                        }
+                                        Err(err) => log::error!("Renderer init failed: {err}"),
+                                    }
+                                }
+                                Err(err) => log::error!("EGL init failed: {err}"),
+                            }
+                        }
+                    }
+                }
+                PollEvent::Main(MainEvent::TerminateWindow { .. }) => {
+                    renderer = None;
+                    if let Some(es) = egl_state.take() {
+                        unsafe { es.destroy() };
+                    }
+                }
+                PollEvent::Main(MainEvent::WindowResized { .. })
+                | PollEvent::Main(MainEvent::ConfigChanged { .. }) => {
+                    if let (Some(win), Some(r), Some(es)) = (app.native_window(), renderer.as_mut(), egl_state.as_mut()) {
+                        let (w, h) = (win.width(), win.height());
+                        es.width = w;
+                        es.height = h;
+                        input.viewport_h_px = h as f32;
+                        unsafe {
+                            let _ = r.resize(w, h);
+                        }
+                        sim.pacer.on_resize();
+                    }
+                }
+                PollEvent::Main(MainEvent::Pause) => sim.transition(GameState::Pause),
+                PollEvent::Main(MainEvent::Resume { .. }) => {
+                    sim.transition(GameState::Play);
+                    last_tick = Instant::now();
+                }
+                PollEvent::Main(MainEvent::Destroy) => running = false,
+                _ => {}
+            });
+
+            if let Ok(mut iter) = app.input_events_iter() {
+                while iter.next(|ev| match ev {
+                    InputEvent::MotionEvent(me) => {
+                        let p = me.pointer_at_index(0);
+                        match me.action() {
+                            MotionAction::Down => {
+                                last_touch = Some((p.x(), p.y()));
+                                if sim.state == GameState::Brief {
+                                    sim.transition(GameState::Play);
+                                }
+                                InputStatus::Handled
+                            }
+                            MotionAction::Move => {
+                                if let Some((lx, ly)) = last_touch {
+                                    input.slew_dx_px += p.x() - lx;
+                                    input.slew_dy_px += p.y() - ly;
+                                }
+                                last_touch = Some((p.x(), p.y()));
+                                InputStatus::Handled
+                            }
+                            MotionAction::Up | MotionAction::Cancel => {
+                                last_touch = None;
+                                InputStatus::Handled
+                            }
+                            _ => InputStatus::Unhandled,
+                        }
+                    }
+                    _ => InputStatus::Unhandled,
+                }) {}
+            }
+
+            let now = Instant::now();
+            let raw_dt = (now - last_tick).as_secs_f32();
+            last_tick = now;
+
+            let (should_render, sleep_hint) = sim.pacer.begin_frame(sim.state, raw_dt);
+            if should_render {
+                let (Some(es), Some(r)) = (egl_state.as_ref(), renderer.as_ref()) else {
+                    continue;
+                };
+                let aspect = es.width.max(1) as f32 / es.height.max(1) as f32;
+                let steps = if sim.state == GameState::Pause { 0 } else { sim.pacer.advance_sim(raw_dt) };
+                let mut cam = sim.compute_camera(aspect);
+                for _ in 0..steps {
+                    cam = sim.step(spectre_sim::constants::SIM_FIXED_DT_SECS, &input, aspect);
+                    input.slew_dx_px = 0.0;
+                    input.slew_dy_px = 0.0;
+                }
+                unsafe {
+                    r.render_frame(&sim, &cam);
+                }
+                es.swap();
+            } else if let Some(dur) = sleep_hint {
+                std::thread::sleep(dur.min(Duration::from_millis(8)));
+            }
+        }
+    }
+}
