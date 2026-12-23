@@ -1,0 +1,4 @@
+build/
+sdk/
+debug.keystore
+*.apk
