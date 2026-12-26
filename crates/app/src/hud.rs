@@ -382,8 +382,8 @@ impl HudRenderer {
                 self.fill_rect(0.0, 0.0, win_w, win_h, SCRIM);
                 let title = "SORTIE ENDED";
                 let sc = format!("SCORE {:06}", sim.score);
-                self.draw_text(cx - Self::text_width(title, 2.8 * s) * 0.5, h * 0.36, 2.8 * s, title, RED);
-                self.draw_text(cx - Self::text_width(&sc, 2.0 * s) * 0.5, h * 0.47, 2.0 * s, &sc, AMBER);
+                self.draw_text(cx - Self::text_width(title, 2.8 * s) * 0.5, win_h * 0.36, 2.8 * s, title, RED);
+                self.draw_text(cx - Self::text_width(&sc, 2.0 * s) * 0.5, win_h * 0.47, 2.0 * s, &sc, AMBER);
                 self.fill_rect(l.redeploy.x, l.redeploy.y, l.redeploy.w, l.redeploy.h, [0.09, 0.11, 0.10, 0.94]);
                 self.stroke_rect(l.redeploy.x, l.redeploy.y, l.redeploy.w, l.redeploy.h, 2.0 * s, AMBER);
                 self.draw_text(
