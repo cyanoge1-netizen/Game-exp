@@ -109,7 +109,8 @@ mod android_entry {
         let mut egl_state: Option<EglState> = None;
         let mut renderer: Option<Renderer> = None;
         let mut input = InputState { sensitivity: 1.0, ..Default::default() };
-        let mut last_touch: Option<(f32, f32)> = None;
+        let mut aim_ptr: Option<(i32, f32, f32)> = None;
+        let mut fire_ptr: Option<i32> = None;
         let mut last_tick = Instant::now();
         let mut running = true;
 
@@ -195,18 +196,32 @@ mod android_entry {
                         if me.pointer_count() == 0 {
                             return InputStatus::Unhandled;
                         }
-                        let p = me.pointer_at_index(0);
-                        let (px, py) = (p.x(), p.y());
                         let (win_w, win_h) = egl_state
                             .as_ref()
                             .map(|es| (es.width as f32, es.height as f32))
                             .unwrap_or((1280.0, 720.0));
                         match me.action() {
-                            MotionAction::Down => {
+                            MotionAction::Down | MotionAction::PointerDown => {
+                                let idx = me.pointer_index();
+                                let p = me.pointer_at_index(idx);
+                                let pid = p.pointer_id();
+                                let (px, py) = (p.x(), p.y());
                                 match HudRenderer::hit_test(sim.state, px, py, win_w, win_h) {
                                     HudAction::StartPlay => {
                                         sim.transition(GameState::Play);
-                                        last_touch = None;
+                                        aim_ptr = None;
+                                        fire_ptr = None;
+                                        input.firing = false;
+                                    }
+                                    HudAction::Restart => {
+                                        let saved_locker = sim.locker.clone();
+                                        let saved_cap = sim.pacer.cap;
+                                        sim = SimWorld::new(saved_cap);
+                                        sim.locker = saved_locker;
+                                        sim.transition(GameState::Play);
+                                        aim_ptr = None;
+                                        fire_ptr = None;
+                                        input.firing = false;
                                     }
                                     HudAction::TogglePause => {
                                         let next = if sim.state == GameState::Pause {
@@ -216,24 +231,22 @@ mod android_entry {
                                         };
                                         sim.transition(next);
                                         input.firing = false;
-                                        last_touch = None;
+                                        fire_ptr = None;
+                                        aim_ptr = None;
                                     }
                                     HudAction::FireHold => {
+                                        fire_ptr = Some(pid);
                                         input.firing = true;
-                                        last_touch = None;
                                     }
                                     HudAction::CycleMode => {
                                         sim.mode = sim.mode.next();
                                         sim.pacer.on_resize();
-                                        last_touch = None;
                                     }
                                     HudAction::CycleZoom => {
                                         sim.zoom_idx = (sim.zoom_idx + 1) % ZOOMS.len();
-                                        last_touch = None;
                                     }
-                                    HudAction::SelectWeapon(idx) => {
-                                        sim.weapon_idx = idx;
-                                        last_touch = None;
+                                    HudAction::SelectWeapon(widx) => {
+                                        sim.weapon_idx = widx;
                                     }
                                     HudAction::CycleFpsCap => {
                                         sim.pacer.cap = match sim.pacer.cap {
@@ -267,24 +280,47 @@ mod android_entry {
                                         }
                                     }
                                     HudAction::None => {
-                                        last_touch = Some((px, py));
+                                        if aim_ptr.is_none() {
+                                            aim_ptr = Some((pid, px, py));
+                                        }
                                     }
                                 }
                                 InputStatus::Handled
                             }
                             MotionAction::Move => {
-                                if !input.firing {
-                                    if let Some((lx, ly)) = last_touch {
-                                        input.slew_dx_px += px - lx;
-                                        input.slew_dy_px += py - ly;
+                                if let Some((apid, lx, ly)) = aim_ptr {
+                                    for i in 0..me.pointer_count() {
+                                        let p = me.pointer_at_index(i);
+                                        if p.pointer_id() == apid {
+                                            let (px, py) = (p.x(), p.y());
+                                            let dx = (px - lx).clamp(-120.0, 120.0);
+                                            let dy = (py - ly).clamp(-120.0, 120.0);
+                                            input.slew_dx_px += dx;
+                                            input.slew_dy_px += dy;
+                                            aim_ptr = Some((apid, px, py));
+                                            break;
+                                        }
                                     }
-                                    last_touch = Some((px, py));
                                 }
                                 InputStatus::Handled
                             }
-                            MotionAction::Up | MotionAction::Cancel => {
+                            MotionAction::Up | MotionAction::PointerUp => {
+                                let pid = me.pointer_at_index(me.pointer_index()).pointer_id();
+                                if fire_ptr == Some(pid) {
+                                    fire_ptr = None;
+                                    input.firing = false;
+                                }
+                                if let Some((apid, _, _)) = aim_ptr {
+                                    if apid == pid {
+                                        aim_ptr = None;
+                                    }
+                                }
+                                InputStatus::Handled
+                            }
+                            MotionAction::Cancel => {
+                                fire_ptr = None;
+                                aim_ptr = None;
                                 input.firing = false;
-                                last_touch = None;
                                 InputStatus::Handled
                             }
                             _ => InputStatus::Unhandled,

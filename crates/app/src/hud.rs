@@ -1,5 +1,6 @@
 //! Zero-dependency GLES 3.0 tactical phosphor-mono 2D HUD & interactive touch controls.
-//! Honors `hud_dpr = 1.0` on touch devices (`RenderConfig::hud_dpr`).
+//! Scales all buttons, margins, and typography proportionally from viewport height
+//! so controls stay ergonomic across 720p, 1080p, and 1440p Android screens.
 
 use glow::{Buffer, Context, HasContext, NativeProgram, NativeVertexArray};
 use spectre_sim::constants::{AIRCRAFT, ZOOMS};
@@ -22,6 +23,7 @@ pub enum HudAction {
     CycleZoom,
     TogglePause,
     StartPlay,
+    Restart,
     SelectWeapon(usize),
     CycleFpsCap,
     CycleShadowRes,
@@ -39,6 +41,101 @@ struct Rect {
 impl Rect {
     fn contains(self, px: f32, py: f32) -> bool {
         px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
+    }
+}
+
+struct HudLayout {
+    s: f32,
+    pad_x: f32,
+    pad_y: f32,
+    pause: Rect,
+    fire: Rect,
+    mode: Rect,
+    zoom: Rect,
+    rack: [Rect; 5],
+    pause_btns: [Rect; 4],
+    redeploy: Rect,
+}
+
+impl HudLayout {
+    fn compute(w: f32, h: f32) -> Self {
+        let s = (h / 420.0).clamp(1.0, 3.0);
+        let pad_x = 32.0 * s;
+        let pad_y = 22.0 * s;
+
+        let pause_w = 56.0 * s;
+        let pause_h = 38.0 * s;
+        let pause = Rect {
+            x: w - pad_x - pause_w,
+            y: pad_y,
+            w: pause_w,
+            h: pause_h,
+        };
+
+        let fire_sz = 104.0 * s;
+        let fire = Rect {
+            x: w - pad_x - fire_sz,
+            y: h - pad_y - fire_sz,
+            w: fire_sz,
+            h: fire_sz,
+        };
+
+        let opt_w = 94.0 * s;
+        let opt_h = 42.0 * s;
+        let opt_gap = 10.0 * s;
+        let zoom = Rect {
+            x: pad_x,
+            y: h - pad_y - opt_h,
+            w: opt_w,
+            h: opt_h,
+        };
+        let mode = Rect {
+            x: pad_x,
+            y: zoom.y - opt_gap - opt_h,
+            w: opt_w,
+            h: opt_h,
+        };
+
+        // Keep weapon rack centered between left optics and right FIRE button.
+        let avail_left = mode.x + mode.w + 14.0 * s;
+        let avail_right = fire.x - 14.0 * s;
+        let avail_w = (avail_right - avail_left).max(200.0);
+        let rack_gap = 7.0 * s;
+        let rack_w = ((avail_w - rack_gap * 4.0) / 5.0).min(86.0 * s).max(40.0);
+        let rack_h = 40.0 * s;
+        let total_w = rack_w * 5.0 + rack_gap * 4.0;
+        let rx0 = avail_left + (avail_w - total_w) * 0.5;
+        let ry = h - pad_y - rack_h;
+        let rack = [
+            Rect { x: rx0, y: ry, w: rack_w, h: rack_h },
+            Rect { x: rx0 + (rack_w + rack_gap), y: ry, w: rack_w, h: rack_h },
+            Rect { x: rx0 + 2.0 * (rack_w + rack_gap), y: ry, w: rack_w, h: rack_h },
+            Rect { x: rx0 + 3.0 * (rack_w + rack_gap), y: ry, w: rack_w, h: rack_h },
+            Rect { x: rx0 + 4.0 * (rack_w + rack_gap), y: ry, w: rack_w, h: rack_h },
+        ];
+
+        let bw = (220.0 * s).min(w - pad_x * 2.0);
+        let bh = 42.0 * s;
+        let bgap = 12.0 * s;
+        let bx = (w - bw) * 0.5;
+        let by = (h - (bh * 4.0 + bgap * 3.0)) * 0.5 + 14.0 * s;
+        let pause_btns = [
+            Rect { x: bx, y: by, w: bw, h: bh },
+            Rect { x: bx, y: by + (bh + bgap), w: bw, h: bh },
+            Rect { x: bx, y: by + 2.0 * (bh + bgap), w: bw, h: bh },
+            Rect { x: bx, y: by + 3.0 * (bh + bgap), w: bw, h: bh },
+        ];
+
+        let rw = (200.0 * s).min(w - pad_x * 2.0);
+        let rh = 46.0 * s;
+        let redeploy = Rect {
+            x: (w - rw) * 0.5,
+            y: h * 0.62,
+            w: rw,
+            h: rh,
+        };
+
+        Self { s, pad_x, pad_y, pause, fire, mode, zoom, rack, pause_btns, redeploy }
     }
 }
 
@@ -91,147 +188,171 @@ impl HudRenderer {
     }
 
     pub fn hit_test(state: GameState, x: f32, y: f32, w: f32, h: f32) -> HudAction {
-        if state == GameState::Brief {
-            return HudAction::StartPlay;
-        }
-        if state == GameState::Pause {
-            let bw = 240.0_f32;
-            let bh = 46.0_f32;
-            let bx = (w - bw) * 0.5;
-            let by = h * 0.30;
-            if (Rect { x: bx, y: by, w: bw, h: bh }).contains(x, y) {
-                return HudAction::TogglePause;
-            }
-            if (Rect { x: bx, y: by + 60.0, w: bw, h: bh }).contains(x, y) {
-                return HudAction::CycleFpsCap;
-            }
-            if (Rect { x: bx, y: by + 120.0, w: bw, h: bh }).contains(x, y) {
-                return HudAction::CycleShadowRes;
-            }
-            if (Rect { x: bx, y: by + 180.0, w: bw, h: bh }).contains(x, y) {
-                return HudAction::CycleBloom;
-            }
-            return HudAction::None;
-        }
-
-        if state == GameState::Play {
-            let pause_r = Rect { x: w - 84.0, y: 16.0, w: 68.0, h: 42.0 };
-            if pause_r.contains(x, y) {
-                return HudAction::TogglePause;
-            }
-            let fire_r = Rect { x: w - 132.0, y: h - 132.0, w: 108.0, h: 108.0 };
-            if fire_r.contains(x, y) {
-                return HudAction::FireHold;
-            }
-            let mode_r = Rect { x: 20.0, y: h - 136.0, w: 96.0, h: 44.0 };
-            if mode_r.contains(x, y) {
-                return HudAction::CycleMode;
-            }
-            let zoom_r = Rect { x: 20.0, y: h - 80.0, w: 96.0, h: 44.0 };
-            if zoom_r.contains(x, y) {
-                return HudAction::CycleZoom;
-            }
-            let rack_w = 72.0_f32;
-            let total_w = rack_w * 5.0 + 4.0 * 8.0;
-            let rx0 = (w - total_w) * 0.5;
-            let ry = h - 56.0;
-            for i in 0..5 {
-                let r = Rect { x: rx0 + i as f32 * (rack_w + 8.0), y: ry, w: rack_w, h: 40.0 };
-                if r.contains(x, y) {
-                    return HudAction::SelectWeapon(i);
+        let l = HudLayout::compute(w, h);
+        match state {
+            GameState::Brief => HudAction::StartPlay,
+            GameState::End => {
+                if l.redeploy.contains(x, y) {
+                    HudAction::Restart
+                } else {
+                    HudAction::None
                 }
             }
+            GameState::Pause => {
+                if l.pause_btns[0].contains(x, y) {
+                    HudAction::TogglePause
+                } else if l.pause_btns[1].contains(x, y) {
+                    HudAction::CycleFpsCap
+                } else if l.pause_btns[2].contains(x, y) {
+                    HudAction::CycleShadowRes
+                } else if l.pause_btns[3].contains(x, y) {
+                    HudAction::CycleBloom
+                } else {
+                    HudAction::None
+                }
+            }
+            GameState::Play => {
+                if l.pause.contains(x, y) {
+                    return HudAction::TogglePause;
+                }
+                if l.fire.contains(x, y) {
+                    return HudAction::FireHold;
+                }
+                if l.mode.contains(x, y) {
+                    return HudAction::CycleMode;
+                }
+                if l.zoom.contains(x, y) {
+                    return HudAction::CycleZoom;
+                }
+                for (i, r) in l.rack.iter().enumerate() {
+                    if r.contains(x, y) {
+                        return HudAction::SelectWeapon(i);
+                    }
+                }
+                HudAction::None
+            }
         }
-        HudAction::None
     }
 
     /// # Safety
     /// Requires a current GLES 3.0 context.
     pub unsafe fn draw(&mut self, gl: &Context, sim: &SimWorld, cfg: &RenderConfig, win_w: f32, win_h: f32) {
         self.verts.clear();
+        let l = HudLayout::compute(win_w, win_h);
+        let s = l.s;
         let (cx, cy) = (win_w * 0.5, win_h * 0.5);
 
         // Sensor reticle & corner brackets during Play/Brief
         if matches!(sim.state, GameState::Play | GameState::Brief) {
-            let g = 18.0;
-            let l = 42.0;
-            self.fill_rect(cx - g - l, cy - 1.0, l, 2.0, PHOS);
-            self.fill_rect(cx + g, cy - 1.0, l, 2.0, PHOS);
-            self.fill_rect(cx - 1.0, cy - g - l, 2.0, l, PHOS);
-            self.fill_rect(cx - 1.0, cy + g, 2.0, l, PHOS);
-            self.stroke_rect(cx - 72.0, cy - 48.0, 144.0, 96.0, 1.5, PHOS_DIM);
+            let g = 14.0 * s;
+            let len = 30.0 * s;
+            let th = (1.5 * s).max(2.0);
+            self.fill_rect(cx - g - len, cy - th * 0.5, len, th, PHOS);
+            self.fill_rect(cx + g, cy - th * 0.5, len, th, PHOS);
+            self.fill_rect(cx - th * 0.5, cy - g - len, th, len, PHOS);
+            self.fill_rect(cx - th * 0.5, cy + g, th, len, PHOS);
+            self.stroke_rect(cx - 56.0 * s, cy - 36.0 * s, 112.0 * s, 72.0 * s, (1.2 * s).max(1.5), PHOS_DIM);
 
             if sim.hit_fx > 0.05 {
                 let hc = [RED[0], RED[1], RED[2], sim.hit_fx.min(1.0)];
-                self.fill_rect(cx - 10.0, cy - 10.0, 6.0, 2.0, hc);
-                self.fill_rect(cx + 4.0, cy - 10.0, 6.0, 2.0, hc);
-                self.fill_rect(cx - 10.0, cy + 8.0, 6.0, 2.0, hc);
-                self.fill_rect(cx + 4.0, cy + 8.0, 6.0, 2.0, hc);
+                let hs = 6.0 * s;
+                let hd = 9.0 * s;
+                self.fill_rect(cx - hd, cy - hd, hs, th, hc);
+                self.fill_rect(cx + hd - hs, cy - hd, hs, th, hc);
+                self.fill_rect(cx - hd, cy + hd - th, hs, th, hc);
+                self.fill_rect(cx + hd - hs, cy + hd - th, hs, th, hc);
             }
 
-            // Top telemetry strip
+            // Top telemetry strip (safe-area padded & scaled)
             let mode_s = match sim.mode {
                 SensorMode::WhiteHot => "WHOT",
                 SensorMode::BlackHot => "BHOT",
                 SensorMode::Tv => "TV",
             };
             let zoom_s = format!("{}X", ZOOMS[sim.zoom_idx.min(ZOOMS.len() - 1)] as u32);
-            self.draw_text(20.0, 20.0, 2.6, &format!("{}  {}", mode_s, zoom_s), PHOS);
-            self.draw_text(20.0, 44.0, 2.2, &format!("SCORE {:06}", sim.score), AMBER);
-            self.draw_text(cx - 60.0, 20.0, 2.4, &format!("WAVE {}", sim.waves.wave_n.max(1)), PHOS);
-            self.draw_text(win_w - 220.0, 24.0, 2.2, &format!("HULL {}%", sim.integrity.round() as u32), if sim.integrity < 35.0 { RED } else { PHOS });
+            self.draw_text(l.pad_x, l.pad_y, 2.0 * s, &format!("{}  {}", mode_s, zoom_s), PHOS);
+            self.draw_text(l.pad_x, l.pad_y + 18.0 * s, 1.7 * s, &format!("SCORE {:06}", sim.score), AMBER);
+            self.draw_text(cx - 32.0 * s, l.pad_y, 1.9 * s, &format!("WAVE {}", sim.waves.wave_n.max(1)), PHOS);
+            let hull_txt = format!("HULL {}%", sim.integrity.round() as u32);
+            let hull_x = l.pause.x - 16.0 * s - Self::text_width(&hull_txt, 1.7 * s);
+            self.draw_text(hull_x, l.pad_y + 10.0 * s, 1.7 * s, &hull_txt, if sim.integrity < 35.0 { RED } else { PHOS });
         }
 
         match sim.state {
             GameState::Brief => {
-                self.fill_rect(0.0, win_h * 0.68, win_w, 96.0, SCRIM);
-                self.draw_text(cx - 180.0, win_h * 0.71, 3.6, "SPECTRE OVERWATCH", AMBER);
-                self.draw_text(cx - 108.0, win_h * 0.76, 2.4, "TAP TO DEPLOY", PHOS);
+                let bh = 78.0 * s;
+                self.fill_rect(0.0, win_h * 0.64, win_w, bh, SCRIM);
+                let title = "SPECTRE OVERWATCH";
+                let sub = "TAP TO DEPLOY";
+                self.draw_text(cx - Self::text_width(title, 2.8 * s) * 0.5, win_h * 0.64 + 14.0 * s, 2.8 * s, title, AMBER);
+                self.draw_text(cx - Self::text_width(sub, 1.9 * s) * 0.5, win_h * 0.64 + 46.0 * s, 1.9 * s, sub, PHOS);
             }
             GameState::Play => {
-                // Touch buttons
-                let pause_r = Rect { x: win_w - 84.0, y: 16.0, w: 68.0, h: 42.0 };
-                self.fill_rect(pause_r.x, pause_r.y, pause_r.w, pause_r.h, SCRIM);
-                self.stroke_rect(pause_r.x, pause_r.y, pause_r.w, pause_r.h, 1.5, PHOS);
-                self.draw_text(pause_r.x + 14.0, pause_r.y + 14.0, 2.0, "II", PHOS);
+                // Pause button
+                self.fill_rect(l.pause.x, l.pause.y, l.pause.w, l.pause.h, SCRIM);
+                self.stroke_rect(l.pause.x, l.pause.y, l.pause.w, l.pause.h, 1.5 * s, PHOS);
+                self.draw_text(
+                    l.pause.x + (l.pause.w - Self::text_width("II", 1.8 * s)) * 0.5,
+                    l.pause.y + (l.pause.h - 9.0 * s) * 0.5,
+                    1.8 * s,
+                    "II",
+                    PHOS,
+                );
 
-                let fire_r = Rect { x: win_w - 132.0, y: win_h - 132.0, w: 108.0, h: 108.0 };
-                self.fill_rect(fire_r.x, fire_r.y, fire_r.w, fire_r.h, [0.45, 0.08, 0.06, 0.65]);
-                self.stroke_rect(fire_r.x, fire_r.y, fire_r.w, fire_r.h, 2.5, RED);
-                self.draw_text(fire_r.x + 26.0, fire_r.y + 44.0, 2.8, "FIRE", PHOS);
+                // Right-thumb FIRE button
+                self.fill_rect(l.fire.x, l.fire.y, l.fire.w, l.fire.h, [0.45, 0.08, 0.06, 0.68]);
+                self.stroke_rect(l.fire.x, l.fire.y, l.fire.w, l.fire.h, 2.2 * s, RED);
+                self.draw_text(
+                    l.fire.x + (l.fire.w - Self::text_width("FIRE", 2.4 * s)) * 0.5,
+                    l.fire.y + (l.fire.h - 12.0 * s) * 0.5,
+                    2.4 * s,
+                    "FIRE",
+                    PHOS,
+                );
 
-                let mode_r = Rect { x: 20.0, y: win_h - 136.0, w: 96.0, h: 44.0 };
-                self.fill_rect(mode_r.x, mode_r.y, mode_r.w, mode_r.h, SCRIM);
-                self.stroke_rect(mode_r.x, mode_r.y, mode_r.w, mode_r.h, 1.5, PHOS);
-                self.draw_text(mode_r.x + 16.0, mode_r.y + 14.0, 2.1, "MODE", PHOS);
+                // Left-thumb optics buttons
+                self.fill_rect(l.mode.x, l.mode.y, l.mode.w, l.mode.h, SCRIM);
+                self.stroke_rect(l.mode.x, l.mode.y, l.mode.w, l.mode.h, 1.5 * s, PHOS);
+                self.draw_text(
+                    l.mode.x + (l.mode.w - Self::text_width("MODE", 1.8 * s)) * 0.5,
+                    l.mode.y + (l.mode.h - 9.0 * s) * 0.5,
+                    1.8 * s,
+                    "MODE",
+                    PHOS,
+                );
 
-                let zoom_r = Rect { x: 20.0, y: win_h - 80.0, w: 96.0, h: 44.0 };
-                self.fill_rect(zoom_r.x, zoom_r.y, zoom_r.w, zoom_r.h, SCRIM);
-                self.stroke_rect(zoom_r.x, zoom_r.y, zoom_r.w, zoom_r.h, 1.5, PHOS);
-                self.draw_text(zoom_r.x + 16.0, zoom_r.y + 14.0, 2.1, "ZOOM", PHOS);
+                self.fill_rect(l.zoom.x, l.zoom.y, l.zoom.w, l.zoom.h, SCRIM);
+                self.stroke_rect(l.zoom.x, l.zoom.y, l.zoom.w, l.zoom.h, 1.5 * s, PHOS);
+                self.draw_text(
+                    l.zoom.x + (l.zoom.w - Self::text_width("ZOOM", 1.8 * s)) * 0.5,
+                    l.zoom.y + (l.zoom.h - 9.0 * s) * 0.5,
+                    1.8 * s,
+                    "ZOOM",
+                    PHOS,
+                );
 
-                // Weapon rack (slots 0..5)
-                let rack_w = 72.0_f32;
-                let total_w = rack_w * 5.0 + 4.0 * 8.0;
-                let rx0 = (win_w - total_w) * 0.5;
-                let ry = win_h - 56.0;
+                // Centered 5-slot weapon rack
                 let ac = &AIRCRAFT[sim.ac_idx.min(AIRCRAFT.len() - 1)];
-                for i in 0..5 {
-                    let rx = rx0 + i as f32 * (rack_w + 8.0);
+                for (i, r) in l.rack.iter().enumerate() {
                     let active = sim.weapon_idx == i;
                     let w = loadout_weapon(ac, i);
-                    self.fill_rect(rx, ry, rack_w, 40.0, SCRIM);
-                    self.stroke_rect(rx, ry, rack_w, 40.0, if active { 2.5 } else { 1.0 }, if active { AMBER } else { PHOS_DIM });
-                    self.draw_text(rx + 8.0, ry + 13.0, 1.8, w.name, if active { AMBER } else { PHOS });
+                    self.fill_rect(r.x, r.y, r.w, r.h, SCRIM);
+                    self.stroke_rect(r.x, r.y, r.w, r.h, (if active { 2.2 } else { 1.0 }) * s, if active { AMBER } else { PHOS_DIM });
+                    let ts = 1.45 * s;
+                    let tw = Self::text_width(w.name, ts);
+                    self.draw_text(
+                        r.x + ((r.w - tw) * 0.5).max(4.0 * s),
+                        r.y + (r.h - 5.0 * ts) * 0.5,
+                        ts,
+                        w.name,
+                        if active { AMBER } else { PHOS },
+                    );
                 }
             }
             GameState::Pause => {
                 self.fill_rect(0.0, 0.0, win_w, win_h, SCRIM);
-                let bw = 240.0_f32;
-                let bh = 46.0_f32;
-                let bx = (win_w - bw) * 0.5;
-                let by = win_h * 0.30;
-                self.draw_text(bx + 62.0, by - 48.0, 3.4, "PAUSED", AMBER);
+                let title = "PAUSED";
+                self.draw_text(cx - Self::text_width(title, 2.8 * s) * 0.5, l.pause_btns[0].y - 36.0 * s, 2.8 * s, title, AMBER);
                 let fps_lbl = match sim.pacer.cap {
                     FpsCap::Fps30 => "FPS: 30",
                     FpsCap::Fps60 => "FPS: 60",
@@ -245,16 +366,33 @@ impl HudRenderer {
                 };
                 let items = ["RESUME", fps_lbl, sh_lbl.as_str(), bl_lbl];
                 for (i, label) in items.iter().enumerate() {
-                    let y = by + i as f32 * 60.0;
-                    self.fill_rect(bx, y, bw, bh, [0.09, 0.11, 0.10, 0.92]);
-                    self.stroke_rect(bx, y, bw, bh, 2.0, if i == 0 { AMBER } else { PHOS });
-                    self.draw_text(bx + 24.0, y + 14.0, 2.2, label, PHOS);
+                    let r = l.pause_btns[i];
+                    self.fill_rect(r.x, r.y, r.w, r.h, [0.09, 0.11, 0.10, 0.92]);
+                    self.stroke_rect(r.x, r.y, r.w, r.h, 1.8 * s, if i == 0 { AMBER } else { PHOS });
+                    self.draw_text(
+                        r.x + (r.w - Self::text_width(label, 1.8 * s)) * 0.5,
+                        r.y + (r.h - 9.0 * s) * 0.5,
+                        1.8 * s,
+                        label,
+                        PHOS,
+                    );
                 }
             }
             GameState::End => {
                 self.fill_rect(0.0, 0.0, win_w, win_h, SCRIM);
-                self.draw_text(cx - 120.0, cy - 30.0, 3.4, "SORTIE ENDED", RED);
-                self.draw_text(cx - 110.0, cy + 20.0, 2.4, &format!("SCORE {:06}", sim.score), AMBER);
+                let title = "SORTIE ENDED";
+                let sc = format!("SCORE {:06}", sim.score);
+                self.draw_text(cx - Self::text_width(title, 2.8 * s) * 0.5, h * 0.36, 2.8 * s, title, RED);
+                self.draw_text(cx - Self::text_width(&sc, 2.0 * s) * 0.5, h * 0.47, 2.0 * s, &sc, AMBER);
+                self.fill_rect(l.redeploy.x, l.redeploy.y, l.redeploy.w, l.redeploy.h, [0.09, 0.11, 0.10, 0.94]);
+                self.stroke_rect(l.redeploy.x, l.redeploy.y, l.redeploy.w, l.redeploy.h, 2.0 * s, AMBER);
+                self.draw_text(
+                    l.redeploy.x + (l.redeploy.w - Self::text_width("REDEPLOY", 1.9 * s)) * 0.5,
+                    l.redeploy.y + (l.redeploy.h - 9.5 * s) * 0.5,
+                    1.9 * s,
+                    "REDEPLOY",
+                    AMBER,
+                );
             }
         }
 
@@ -276,6 +414,10 @@ impl HudRenderer {
         gl.draw_arrays(glow::TRIANGLES, 0, (self.verts.len() / 6) as i32);
         gl.bind_vertex_array(None);
         gl.disable(glow::BLEND);
+    }
+
+    fn text_width(text: &str, scale: f32) -> f32 {
+        (text.chars().count() as f32 * 4.2 * scale).max(0.0)
     }
 
     fn fill_rect(&mut self, x: f32, y: f32, w: f32, h: f32, c: [f32; 4]) {
