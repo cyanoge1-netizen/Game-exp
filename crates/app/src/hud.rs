@@ -263,16 +263,19 @@ impl HudRenderer {
                 self.fill_rect(cx + hd - hs, cy + hd - th, hs, th, hc);
             }
 
-            // Top telemetry strip (safe-area padded & scaled)
+            // Top telemetry strip (safe-area padded, crisp spacing, zero overlap)
             let mode_s = match sim.mode {
                 SensorMode::WhiteHot => "WHOT",
                 SensorMode::BlackHot => "BHOT",
                 SensorMode::Tv => "TV",
             };
             let zoom_s = format!("{}X", ZOOMS[sim.zoom_idx.min(ZOOMS.len() - 1)] as u32);
-            self.draw_text(l.pad_x, l.pad_y, 2.0 * s, &format!("{}  {}", mode_s, zoom_s), PHOS);
-            self.draw_text(l.pad_x, l.pad_y + 18.0 * s, 1.7 * s, &format!("SCORE {:06}", sim.score), AMBER);
-            self.draw_text(cx - 32.0 * s, l.pad_y, 1.9 * s, &format!("WAVE {}", sim.waves.wave_n.max(1)), PHOS);
+            let top_hdr = format!("{}  {}", mode_s, zoom_s);
+            let sc_hdr = format!("SCORE {:06}", sim.score);
+            let wave_hdr = format!("WAVE {}", sim.waves.wave_n.max(1));
+            self.draw_text(l.pad_x, l.pad_y, 1.9 * s, &top_hdr, PHOS);
+            self.draw_text(l.pad_x, l.pad_y + 16.0 * s, 1.6 * s, &sc_hdr, AMBER);
+            self.draw_text(cx - Self::text_width(&wave_hdr, 1.85 * s) * 0.5, l.pad_y, 1.85 * s, &wave_hdr, PHOS);
             let hull_txt = format!("HULL {}%", sim.integrity.round() as u32);
             let hull_x = l.pause.x - 16.0 * s - Self::text_width(&hull_txt, 1.7 * s);
             self.draw_text(hull_x, l.pad_y + 10.0 * s, 1.7 * s, &hull_txt, if sim.integrity < 35.0 { RED } else { PHOS });
@@ -310,24 +313,30 @@ impl HudRenderer {
                     PHOS,
                 );
 
-                // Left-thumb optics buttons
+                // Left-thumb optics buttons with live active mode & zoom readout
+                let mode_lbl = match sim.mode {
+                    SensorMode::WhiteHot => "WHOT",
+                    SensorMode::BlackHot => "BHOT",
+                    SensorMode::Tv => "TV",
+                };
                 self.fill_rect(l.mode.x, l.mode.y, l.mode.w, l.mode.h, SCRIM);
                 self.stroke_rect(l.mode.x, l.mode.y, l.mode.w, l.mode.h, 1.5 * s, PHOS);
                 self.draw_text(
-                    l.mode.x + (l.mode.w - Self::text_width("MODE", 1.8 * s)) * 0.5,
+                    l.mode.x + (l.mode.w - Self::text_width(mode_lbl, 1.8 * s)) * 0.5,
                     l.mode.y + (l.mode.h - 9.0 * s) * 0.5,
                     1.8 * s,
-                    "MODE",
-                    PHOS,
+                    mode_lbl,
+                    AMBER,
                 );
 
+                let zoom_lbl = format!("ZOOM {}X", ZOOMS[sim.zoom_idx.min(ZOOMS.len() - 1)] as u32);
                 self.fill_rect(l.zoom.x, l.zoom.y, l.zoom.w, l.zoom.h, SCRIM);
                 self.stroke_rect(l.zoom.x, l.zoom.y, l.zoom.w, l.zoom.h, 1.5 * s, PHOS);
                 self.draw_text(
-                    l.zoom.x + (l.zoom.w - Self::text_width("ZOOM", 1.8 * s)) * 0.5,
-                    l.zoom.y + (l.zoom.h - 9.0 * s) * 0.5,
-                    1.8 * s,
-                    "ZOOM",
+                    l.zoom.x + (l.zoom.w - Self::text_width(&zoom_lbl, 1.55 * s)) * 0.5,
+                    l.zoom.y + (l.zoom.h - 7.8 * s) * 0.5,
+                    1.55 * s,
+                    &zoom_lbl,
                     PHOS,
                 );
 

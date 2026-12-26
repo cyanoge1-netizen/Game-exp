@@ -422,23 +422,69 @@ pub fn push_helo_mesh(m: &mut MeshData, hl: &EnemyHelo, time: f32) {
     }
 }
 
+/// Smooth-normal low-poly faceted puff sphere (replaces boxy cubes for smoke/fire clouds).
 pub fn push_particle_mesh(m: &mut MeshData, p: &Particle) {
-    let s = p.size.max(0.4);
-    push_entity_box(m, p.x, p.y - s * 0.5, p.z, s, s, s, p.color, p.heat);
+    let r = (p.size * 0.55).max(0.28);
+    let (cx, cy, cz) = (p.x, p.y, p.z);
+    let v_top = [cx, cy + r, cz];
+    let v_bot = [cx, cy - r, cz];
+    let ring = [
+        [cx + r, cy, cz],
+        [cx, cy, cz + r],
+        [cx - r, cy, cz],
+        [cx, cy, cz - r],
+    ];
+    let push_tri = |m: &mut MeshData, a: [f32; 3], b: [f32; 3], c: [f32; 3], col: [f32; 3], heat: f32| {
+        let norm_of = |pt: [f32; 3]| -> [f32; 3] {
+            let nx = pt[0] - cx;
+            let ny = pt[1] - cy;
+            let nz = pt[2] - cz;
+            let l = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-4);
+            [nx / l, ny / l, nz / l]
+        };
+        let i0 = m.push_vert(a, norm_of(a), col, heat, 0.0);
+        let i1 = m.push_vert(b, norm_of(b), col, heat, 0.0);
+        let i2 = m.push_vert(c, norm_of(c), col, heat, 0.0);
+        m.indices.extend_from_slice(&[i0, i1, i2]);
+    };
+    let top_col = shade(p.color, 1.08);
+    let bot_col = shade(p.color, 0.78);
+    for i in 0..4 {
+        let j = (i + 1) % 4;
+        push_tri(m, ring[i], v_top, ring[j], top_col, p.heat);
+        push_tri(m, ring[j], v_bot, ring[i], bot_col, p.heat * 0.92);
+    }
 }
 
+/// True 3D oriented tracer beam aligned directly along `(dx, dy, dz)` from muzzle to target.
 pub fn push_tracer_mesh(m: &mut MeshData, t: &TracerStreak) {
     let head = t.traveled.min(t.dist);
     let tail = (t.traveled - t.len).max(0.0);
     if head <= tail {
         return;
     }
-    let mid = (head + tail) * 0.5;
-    let cx = t.x0 + t.dx * mid;
-    let cy = t.y0 + t.dy * mid;
-    let cz = t.z0 + t.dz * mid;
-    let yaw = t.dz.atan2(t.dx);
-    push_rot_box(m, cx, cy, cz, yaw, head - tail, 0.42, 0.42, t.color, 1.55);
+    let dl = (t.dx * t.dx + t.dy * t.dy + t.dz * t.dz).sqrt().max(1e-4);
+    let fwd = [t.dx / dl, t.dy / dl, t.dz / dl];
+    let up_ref = if fwd[1].abs() > 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+    // right = normalize(cross(fwd, up_ref))
+    let rx = fwd[1] * up_ref[2] - fwd[2] * up_ref[1];
+    let ry = fwd[2] * up_ref[0] - fwd[0] * up_ref[2];
+    let rz = fwd[0] * up_ref[1] - fwd[1] * up_ref[0];
+    let rl = (rx * rx + ry * ry + rz * rz).sqrt().max(1e-4);
+    let r = [rx / rl, ry / rl, rz / rl];
+    // up = cross(right, fwd)
+    let u = [
+        r[1] * fwd[2] - r[2] * fwd[1],
+        r[2] * fwd[0] - r[0] * fwd[2],
+        r[0] * fwd[1] - r[1] * fwd[0],
+    ];
+    let hw = 0.20_f32;
+    let p_a = [t.x0 + fwd[0] * tail, t.y0 + fwd[1] * tail, t.z0 + fwd[2] * tail];
+    let p_b = [t.x0 + fwd[0] * head, t.y0 + fwd[1] * head, t.z0 + fwd[2] * head];
+    let add = |p: [f32; 3], v: [f32; 3], k: f32| [p[0] + v[0] * k, p[1] + v[1] * k, p[2] + v[2] * k];
+    // Crossed billboard ribbons (two perpendicular planes along the true 3D flight ray)
+    m.push_quad(add(p_a, r, -hw), add(p_b, r, -hw), add(p_b, r, hw), add(p_a, r, hw), u, t.color, 1.65, 0.0);
+    m.push_quad(add(p_a, u, -hw), add(p_b, u, -hw), add(p_b, u, hw), add(p_a, u, hw), r, t.color, 1.65, 0.0);
 }
 
 pub fn push_shock_ring(m: &mut MeshData, r: &ShockRing) {
